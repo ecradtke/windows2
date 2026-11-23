@@ -35,24 +35,33 @@ sudo -n dmesg 2>/dev/null | grep -iE 'intel_vpu|\bxe\b|i915|firmware' | tail -20
 
 hdr "OpenVINO as the service sees it ($PY)"
 if [[ -x "$PY" ]]; then
-  ZE_INIT_ALL_DRIVER_TYPES_ENABLE=1 "$PY" - <<'PYEOF'
-import importlib.metadata as md
-for p in ("openvino", "openvino-genai", "openvino-tokenizers", "optimum-intel", "transformers"):
-    try: print(f"{p:20s} {md.version(p)}")
-    except Exception: print(f"{p:20s} NOT INSTALLED")
-import openvino as ov
-core = ov.Core()
-print("available_devices:", core.available_devices)
-for d in core.available_devices:
-    try: print(f"  {d}: {core.get_property(d, 'FULL_DEVICE_NAME')}")
-    except Exception as e: print(f"  {d}: {e}")
-for want in ("GPU", "NPU"):
-    if want not in core.available_devices:
-        print(f"[!] OpenVINO cannot see the {want}: this is a driver/permission problem, not a model problem.")
-if "GPU" in core.available_devices:
-    try: print("GPU memory (GB):", round(core.get_property("GPU", "GPU_DEVICE_TOTAL_MEM_SIZE") / 1024**3, 1))
-    except Exception as e: print("GPU memory: n/a", e)
+  # Run from a real file with a __main__ guard: on Python 3.14 OpenVINO starts a multiprocessing
+  # forkserver, which re-imports the main script and crashes when the script came from stdin.
+  PYTMP="$(mktemp --suffix=.py)"; trap 'rm -f "$PYTMP"' EXIT
+  cat > "$PYTMP" <<'PYEOF'
+def main():
+    import importlib.metadata as md
+    for p in ("openvino", "openvino-genai", "openvino-tokenizers", "optimum-intel", "transformers"):
+        try: print(f"{p:20s} {md.version(p)}")
+        except Exception: print(f"{p:20s} NOT INSTALLED")
+    import openvino as ov
+    core = ov.Core()
+    print("available_devices:", core.available_devices)
+    for d in core.available_devices:
+        try: print(f"  {d}: {core.get_property(d, 'FULL_DEVICE_NAME')}")
+        except Exception as e: print(f"  {d}: {e}")
+    for want in ("GPU", "NPU"):
+        if want not in core.available_devices:
+            print(f"[!] OpenVINO cannot see the {want}: this is a driver/permission problem, not a model problem.")
+    if "GPU" in core.available_devices:
+        try: print("GPU memory (GB):", round(core.get_property("GPU", "GPU_DEVICE_TOTAL_MEM_SIZE") / 1024**3, 1))
+        except Exception as e: print("GPU memory: n/a", e)
+
+
+if __name__ == "__main__":
+    main()
 PYEOF
+  (cd /tmp && ZE_INIT_ALL_DRIVER_TYPES_ENABLE=1 "$PY" "$PYTMP")
 else
   echo "[!] $PY not found (set OPENVINO_PYTHON in .env or run ./scripts/install.sh)"
 fi
