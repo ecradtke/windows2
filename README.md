@@ -1,6 +1,6 @@
-# K13 AI Hub - Ubuntu Server Edition (native OpenVINO, no containers)
+# K13 AI Hub - Ubuntu Desktop Edition (native OpenVINO, no containers)
 
-A locally hosted RAG platform on Intel hardware, running as plain **systemd services** on Ubuntu Server.
+A locally hosted RAG platform on Intel hardware, running as plain **systemd services** on Ubuntu Desktop (Ubuntu Server works too).
 **OpenVINO does all the AI work**: the chat LLM runs on the Intel GPU and the embeddings on the Intel NPU.
 
 ```
@@ -21,13 +21,14 @@ A locally hosted RAG platform on Intel hardware, running as plain **systemd serv
 
 ```bash
 sudo mkdir -p /opt/fetch42 && sudo chown $USER:$USER /opt/fetch42
-git clone https://github.com/ecradtke/ubuntuport /opt/fetch42 && cd /opt/fetch42
+git clone https://github.com/ecradtke/ubuntu2 /opt/fetch42 && cd /opt/fetch42
 ./scripts/install.sh          # first run creates .env and stops: edit it, then run again
 nano .env
 ./scripts/install.sh
 ./scripts/k13ctl.sh logs openvino     # first start downloads and compiles the models
 ./scripts/k13ctl.sh status
 ./scripts/install.sh --with-share --with-backups   # optional: network share + nightly backups (04:00 / 04:15)
+./scripts/desktop-launcher.sh                       # optional: app menu icon that opens the portal
 ```
 
 Full guide (prerequisites, GPU/NPU notes, models, troubleshooting): [docs/install_ubuntu.md](docs/install_ubuntu.md).
@@ -40,6 +41,7 @@ Full guide (prerequisites, GPU/NPU notes, models, troubleshooting): [docs/instal
 | `update.sh` | `git pull`, refresh packages and units, restart services |
 | `k13ctl.sh` | `status`, `start/stop/restart <svc>`, `logs <svc>`, `test` |
 | `backup_k13.sh`, `backup_postgres.sh`, `install-cron.sh` | Project + Qdrant and PostgreSQL backups to `DROPIT_DIR`, scheduled by cron |
+| `desktop-launcher.sh` | Adds a "K13 AI Hub" icon to the Ubuntu Desktop app grid that opens the portal |
 | `setup-share.sh` | Creates the `dropit` folder and shares it over SMB (Samba) to your LAN |
 | `uninstall.sh` | Remove the services (data kept) |
 | `run-*.sh`, `_lib.sh` | What systemd actually launches; read settings from `.env` |
