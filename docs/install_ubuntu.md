@@ -33,7 +33,7 @@ Set at least:
 | Setting | Meaning |
 |---|---|
 | `OPENVINO_PYTHON` / `OPENVINO_SETUPVARS` | only if OpenVINO is not in this project's own venv (blank = the installer creates `.venv-openvino`) |
-| `DEFAULT_MODEL` | OpenVINO LLM repo on Hugging Face (default `OpenVINO/Qwen3-8B-int4-ov`) |
+| `DEFAULT_MODEL` | OpenVINO LLM repo on Hugging Face (default `OpenVINO/gemma-4-E4B-it-int4-ov`, Gemma 4 E4B int4; needs OpenVINO 2026.4 or newer) |
 | `EMBED_MODEL` | `BAAI/bge-base-en-v1.5` (768 dims) is the default and `install.sh` resets it on every run (`--keep-embed-model` to opt out). If the dimension changes, the RSS sync recreates the Qdrant collection and re-embeds everything from Postgres automatically |
 | `FRESHRSS_*`, `PG_*` | your NAS FreshRSS and PostgreSQL logins |
 | `HF_TOKEN` | Hugging Face token (model downloads) |
@@ -48,7 +48,7 @@ distribution", set `OPENVINO_PYTHON` to the interpreter where OpenVINO already w
 `$OPENVINO_PYTHON -m pip install -r openvino/requirements.txt` for whatever is missing.
 
 ## 3. First start and models
-The first start of `k13-openvino` downloads the LLM (about 5.5 GB for Qwen3-8B) and exports and compiles the embedding model for the NPU. It can take
+The first start of `k13-openvino` downloads the LLM (about 6.5 GB for Gemma 4 E4B) and exports and compiles the embedding model for the NPU. It can take
 10 to 20 minutes:
 ```bash
 ./scripts/k13ctl.sh logs openvino        # Ctrl+C to leave; the service keeps running
@@ -107,8 +107,9 @@ Or step by step:
 | Remove services (data kept) | `./scripts/uninstall.sh` |
 
 ## 6. Troubleshooting
+- **Gemma 4 fails to load (unsupported architecture / unknown model type):** it needs OpenVINO 2026.4+. Upgrade with `$OPENVINO_PYTHON -m pip install -U -r openvino/requirements.txt`, or set `DEFAULT_MODEL=OpenVINO/gemma-3-4b-it-int4-ov` in `.env`.
 - **`k13-openvino` keeps restarting:** read `./scripts/k13ctl.sh logs openvino`. Missing Python packages -> `$OPENVINO_PYTHON -m pip install -r openvino/requirements.txt`.
-- **LLM on CPU instead of GPU / NPU embeddings on CPU:** check `ls -l /dev/dri /dev/accel` (group `render`), that the Intel GPU/NPU drivers are installed, and the compile error in the logs.
+- **LLM on CPU instead of GPU / NPU embeddings on CPU:** run `./scripts/diagnose-gpu.sh` first: it shows the drivers, groups, what OpenVINO can see and the exact GPU/NPU compile error (`llm_fallback_reason` / `embed_fallback_reason`). Otherwise check `ls -l /dev/dri /dev/accel` (group `render`), that the Intel GPU/NPU drivers are installed, and the compile error in the logs.
 - **"Switch failed ... did not fit on the Intel GPU":** the model is too big for the ~6.8 GB GPU budget; the previous model was restored. Choose a smaller one.
 - **Portal says inference server unreachable:** the OpenVINO service may still be loading models; check `k13ctl.sh status`.
 - **RSS sync fails to connect to PostgreSQL:** wrong `PG_HOST`/`PG_PORT` in `.env`, or the NAS firewall. Test: `nc -zv $PG_HOST $PG_PORT`.

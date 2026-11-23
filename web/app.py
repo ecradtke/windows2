@@ -372,7 +372,7 @@ def html_download_button(question, answer, sources, stats, key):
     st.download_button("💾 Save as HTML", data=answer_to_html(question, answer, sources, stats).encode("utf-8"),
                        file_name=f"report_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html", key=key)
 
-DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "OpenVINO/Phi-3.5-mini-instruct-int4-ov")
+DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "OpenVINO/gemma-4-E4B-it-int4-ov")
 
 # ==============================================================================
 # Sidebar Configuration
@@ -546,11 +546,12 @@ st.sidebar.markdown("### 🔄 Switch LLM Model")
 
 # Known pre-converted OpenVINO INT4 LLM models on Hugging Face Hub
 CURATED_OV_MODELS = {
-    "OpenVINO/Phi-3.5-mini-instruct-int4-ov":  "Phi-3.5 Mini  •  3.8B  •  ~2.2 GB  (default)",
+    "OpenVINO/gemma-4-E4B-it-int4-ov":          "Gemma 4 E4B  •  4B effective  •  ~6.5 GB on disk  (default, needs OpenVINO 2026.4+)",
+    "OpenVINO/Phi-3.5-mini-instruct-int4-ov":  "Phi-3.5 Mini  •  3.8B  •  ~2.2 GB",
     "OpenVINO/Phi-4-mini-instruct-int4-ov":    "Phi-4 Mini ⭐  •  3.8B  •  ~2.5 GB  (recommended)",
     "OpenVINO/Qwen3-4B-int4-ov":               "Qwen3 4B  •  4B  •  ~2.8 GB  (coding + reasoning)",
     "OpenVINO/Llama-3.2-3B-Instruct-int4-ov": "Llama 3.2 3B  •  3B  •  ~2.0 GB  (Meta reliable)",
-    "OpenVINO/gemma-3-4B-it-int4-ov":          "Gemma 3 4B  •  4B  •  ~2.5 GB  (Google reasoning)",
+    "OpenVINO/gemma-3-4b-it-int4-ov":          "Gemma 3 4B  •  4B  •  ~2.5 GB  (Google reasoning)",
     "OpenVINO/Qwen2.5-7B-Instruct-int4-ov":    "Qwen2.5 7B Instruct ⭐  •  7B  •  ~4.3 GB  (news summaries, small KV cache = long context)",
     "OpenVINO/Mistral-7B-Instruct-v0.3-int4-ov": "Mistral 7B v0.3  •  7B  •  ~4.2 GB  (clean, concise writing, 32k ctx)",
     "OpenVINO/Llama-3.1-8B-Instruct-int4-ov":  "Llama 3.1 8B Instruct  •  8B  •  ~4.8 GB  (128k ctx)",
