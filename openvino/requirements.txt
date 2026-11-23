@@ -1,8 +1,10 @@
 # OpenVINO LLM + embedding server (native). If pip has no wheels for your Python version, set OPENVINO_PYTHON
 # in .env to the interpreter where OpenVINO is already installed (it needs these packages too).
-openvino
-openvino-genai
-optimum-intel[openvino]
+# Gemma 4 (the default model) needs OpenVINO 2026.4 or newer
+openvino>=2026.4
+openvino-genai>=2026.4
+openvino-tokenizers>=2026.4
+optimum-intel[openvino]>=2.2.0
 transformers
 accelerate
 numpy

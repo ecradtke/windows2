@@ -17,7 +17,7 @@ External: FreshRSS API and PostgreSQL (`fetch42`, `freshrss`) on the NAS; backup
 
 ## Hardware topology
 - **Intel NPU** (`/dev/accel/accel0`): embeddings, `BAAI/bge-base-en-v1.5` (768 dims, the default at every start and install), static shape `(1, 512)`.
-- **Intel GPU** (`/dev/dri`): chat LLM, default `OpenVINO/Qwen3-8B-int4-ov`. On this machine the GPU runtime caps at ~6.8 GB, so 8B int4 is the ceiling.
+- **Intel GPU** (`/dev/dri`): chat LLM, default `OpenVINO/gemma-4-E4B-it-int4-ov` (a vision-language export, loaded with `openvino_genai.VLMPipeline` and used for text chat; plain LLM exports use `LLMPipeline`). On this machine the GPU runtime caps at ~6.8 GB, so 8B int4 is the ceiling.
 - **Intel CPU**: fallback. A model switch that only fits on the CPU is rolled back unless `SWITCH_ALLOW_CPU=on`.
 
 ## Layout

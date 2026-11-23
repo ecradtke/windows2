@@ -41,6 +41,7 @@ Full guide (prerequisites, GPU/NPU notes, models, troubleshooting): [docs/instal
 | `update.sh` | `git pull`, refresh packages and units, restart services |
 | `k13ctl.sh` | `status`, `start/stop/restart <svc>`, `logs <svc>`, `test` |
 | `backup_k13.sh`, `backup_postgres.sh`, `install-cron.sh` | Project + Qdrant and PostgreSQL backups to `DROPIT_DIR`, scheduled by cron |
+| `diagnose-gpu.sh` | Read-only report on why models run on the CPU instead of the Intel GPU / NPU (drivers, groups, OpenVINO devices, server errors) |
 | `desktop-launcher.sh` | Adds a "K13 AI Hub" icon to the Ubuntu Desktop app grid that opens the portal |
 | `setup-share.sh` | Creates the `dropit` folder and shares it over SMB (Samba) to your LAN |
 | `uninstall.sh` | Remove the services (data kept) |

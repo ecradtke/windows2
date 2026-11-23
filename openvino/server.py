@@ -33,7 +33,7 @@ os.makedirs(CACHE_DIR, exist_ok=True)
 
 INFERENCE_DEVICE = os.getenv("LLM_DEVICE") or os.getenv("INFERENCE_DEVICE", "GPU")
 EMBED_DEVICE = os.getenv("EMBED_DEVICE", "NPU")
-DEFAULT_LLM_REPO = os.getenv("DEFAULT_MODEL") or os.getenv("DEFAULT_MODEL_REPO", "OpenVINO/Phi-3.5-mini-instruct-int4-ov")
+DEFAULT_LLM_REPO = os.getenv("DEFAULT_MODEL") or os.getenv("DEFAULT_MODEL_REPO", "OpenVINO/gemma-4-E4B-it-int4-ov")
 DEFAULT_EMBED_REPO = os.getenv("EMBED_MODEL") or os.getenv("DEFAULT_EMBED_REPO", "BAAI/bge-base-en-v1.5")
 # Reasoning models (Qwen3, ...) burn their token budget on hidden <think> reasoning and can run out
 # before writing an answer. Thinking is OFF by default; set LLM_THINKING=on to allow it.
@@ -51,6 +51,8 @@ llm_lock = threading.Lock()
 embed_lock = threading.Lock()
 
 llm_pipeline = None
+# True when the loaded chat model is a vision-language export (Gemma 3/4 and similar), run via VLMPipeline
+llm_is_vlm = False
 llm_tokenizer = None
 embed_model = None
 embed_tokenizer = None
@@ -59,6 +61,9 @@ active_llm_device = "Unknown"
 active_embed_device = "Unknown"
 llm_init_error = None
 embed_init_error = None
+# Why the last GPU/NPU compile failed when the model then fell back to the CPU (kept for /healthz)
+llm_fallback_reason = None
+embed_fallback_reason = None
 current_llm_repo = DEFAULT_LLM_REPO
 current_embed_repo = DEFAULT_EMBED_REPO
 model_switch_status: Dict[str, Any] = {"state": "idle", "model": DEFAULT_LLM_REPO, "error": None}
@@ -107,11 +112,24 @@ def check_inference_devices():
         return "GPU", "NPU"
 
 
+LLM_IR_FILE = "openvino_model.xml"            # plain text LLM export (Qwen, Phi, Llama, ...)
+VLM_IR_FILE = "openvino_language_model.xml"   # vision-language export (Gemma 3, Gemma 4 E2B/E4B, ...)
+
+
+def llm_ir_present(model_dir: str) -> bool:
+    """True when either kind of OpenVINO LLM export is already on disk."""
+    return any(os.path.exists(os.path.join(model_dir, f)) for f in (LLM_IR_FILE, VLM_IR_FILE))
+
+
+def is_vlm_dir(model_dir: str) -> bool:
+    return os.path.exists(os.path.join(model_dir, VLM_IR_FILE)) and not os.path.exists(os.path.join(model_dir, LLM_IR_FILE))
+
+
 def ensure_llm_downloaded(target_repo: str):
     """Download an LLM repo from Hugging Face if it is not already on disk (raises on failure)."""
     from huggingface_hub import snapshot_download
     model_local_dir = os.path.join(MODELS_DIR, target_repo.split("/")[-1].lower())
-    if os.path.exists(os.path.join(model_local_dir, "openvino_model.xml")):
+    if llm_ir_present(model_local_dir):
         return
     logger.info(f"Downloading LLM model from Hugging Face: {target_repo}...")
     snapshot_download(
@@ -123,7 +141,7 @@ def ensure_llm_downloaded(target_repo: str):
 
 
 def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
-    global llm_pipeline, llm_tokenizer, active_llm_device, llm_init_error, current_llm_repo
+    global llm_pipeline, llm_tokenizer, active_llm_device, llm_init_error, current_llm_repo, llm_is_vlm, llm_fallback_reason
     import openvino_genai as ov_genai
     from huggingface_hub import snapshot_download
 
@@ -133,7 +151,7 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     model_path = model_local_dir
 
     # Download if not already present
-    if not os.path.exists(os.path.join(model_local_dir, "openvino_model.xml")):
+    if not llm_ir_present(model_local_dir):
         logger.info(f"Downloading LLM model from Hugging Face: {target_repo}...")
         try:
             snapshot_download(
@@ -156,10 +174,15 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     # Determine target device — env var takes precedence over the argument.
     target_device = os.getenv("LLM_DEVICE") or os.getenv("INFERENCE_DEVICE") or device or "GPU"
 
-    logger.info(f"Compiling LLM pipeline [{target_repo}] on Intel {target_device}...")
+    vlm = is_vlm_dir(model_local_dir)
+    PipelineClass = ov_genai.VLMPipeline if vlm else ov_genai.LLMPipeline
+    kind = "VLMPipeline (vision-language export, used for text chat)" if vlm else "LLMPipeline"
+    logger.info(f"Compiling LLM pipeline [{target_repo}] on Intel {target_device} with {kind}...")
     try:
         # No extra plugin properties: KV_CACHE_PRECISION/ENABLE_MMAP/CACHE_DIR overrides broke GPU execution.
-        llm_pipeline = ov_genai.LLMPipeline(model_path, target_device)
+        llm_pipeline = PipelineClass(model_path, target_device)
+        llm_is_vlm = vlm
+        llm_fallback_reason = None
         active_llm_device = target_device
         current_llm_repo = target_repo
         llm_init_error = None
@@ -168,10 +191,12 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     except Exception as e:
         logger.error(f"Failed to load LLM [{target_repo}] on Intel {target_device}: {e}")
         llm_init_error = f"{target_device} compilation failed: {e}"
+        llm_fallback_reason = llm_init_error
         if target_device != "CPU":
             logger.warning("Attempting fallback compilation to Intel CPU (OpenVINO accelerated)...")
             try:
-                llm_pipeline = ov_genai.LLMPipeline(model_path, "CPU")
+                llm_pipeline = PipelineClass(model_path, "CPU")
+                llm_is_vlm = vlm
                 active_llm_device = "CPU"
                 current_llm_repo = target_repo
                 llm_init_error = None
@@ -183,7 +208,7 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
 
 
 def load_embed_model(device: str = "NPU", repo_id: str = None):
-    global embed_model, embed_tokenizer, active_embed_device, embed_init_error, current_embed_repo
+    global embed_model, embed_tokenizer, active_embed_device, embed_init_error, current_embed_repo, embed_fallback_reason
     import openvino as ov
     from transformers import AutoTokenizer
     from huggingface_hub import snapshot_download
@@ -262,6 +287,7 @@ def load_embed_model(device: str = "NPU", repo_id: str = None):
             compiled_embed_model = core.compile_model(model, device_name="NPU")
             embed_model = compiled_embed_model
             active_embed_device = "NPU"
+            embed_fallback_reason = None
             current_embed_repo = target_repo
             embed_init_error = None
             logger.info("[✓] Embedding model compiled and ready on Intel NPU.")
@@ -269,6 +295,7 @@ def load_embed_model(device: str = "NPU", repo_id: str = None):
         except Exception as ne:
             logger.error(f"Failed to compile embedding model on NPU: {ne}")
             embed_init_error = f"NPU compilation failed: {ne}"
+            embed_fallback_reason = embed_init_error
             logger.warning("NPU unavailable — falling back to CPU for embeddings.")
 
     # 4. Fallback: CPU only (never GPU for embeddings — NPU is the target).
@@ -429,8 +456,26 @@ def compute_embedding(text: str) -> List[float]:
 
 
 def locked_generate(prompt, gen_config, streamer=None):
-    """Blocking LLM generation on the GPU, serialized by llm_lock."""
+    """Blocking LLM generation on the GPU, serialized by llm_lock.
+
+    Without a streamer this returns the generated text (str). With a streamer it returns the
+    pipeline's result object (used for perf_metrics). A VLMPipeline gets the same text-only call:
+    the prompt is already chat-formatted, so the pipeline must not apply the chat template again.
+    """
     with llm_lock:
+        if llm_is_vlm:
+            try:
+                gen_config.apply_chat_template = False
+            except Exception:
+                pass
+            kwargs = {"generation_config": gen_config}
+            if streamer is not None:
+                kwargs["streamer"] = streamer
+            result = llm_pipeline.generate(prompt, **kwargs)
+            if streamer is not None:
+                return result
+            texts = getattr(result, "texts", None)
+            return texts[0] if texts else str(result)
         if streamer is None:
             return llm_pipeline.generate(prompt, gen_config)
         return llm_pipeline.generate(prompt, gen_config, streamer)
@@ -620,6 +665,9 @@ async def health():
         "device_details": device_details,
         "llm_error": llm_init_error,
         "embed_error": embed_init_error,
+        "llm_fallback_reason": llm_fallback_reason,
+        "embed_fallback_reason": embed_fallback_reason,
+        "llm_pipeline": "VLMPipeline" if llm_is_vlm else "LLMPipeline",
         "current_model": current_llm_repo,
         "model_switch": model_switch_status,
         "models": list(active_models_metadata.keys())
@@ -634,7 +682,7 @@ def diag():
     gen_config = ov_genai.GenerationConfig()
     gen_config.max_new_tokens = 400
     start = time.time()
-    output = llm_pipeline.generate("Count from 1 to 40.", gen_config)
+    output = locked_generate("Count from 1 to 40.", gen_config)
     elapsed = time.time() - start
     return {
         "llm_hardware": active_llm_device,
