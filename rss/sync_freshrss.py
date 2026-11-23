@@ -6,7 +6,8 @@ import psycopg2
 from psycopg2.extras import execute_batch
 from bs4 import BeautifulSoup
 from qdrant_client import QdrantClient
-from qdrant_client.models import PointStruct, VectorParams, Distance
+from qdrant_client.models import (PointStruct, VectorParams, Distance, Filter, FieldCondition,
+                                  Range, FilterSelector, PayloadSchemaType)
 
 # --- Configuration ---
 FRESHRSS_BASE_URL = os.getenv("FRESHRSS_BASE_URL", "http://192.168.4.22:9801")
@@ -25,6 +26,15 @@ QDRANT_HOST = os.getenv("QDRANT_HOST", "k13-qdrant")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", "6333"))
 QDRANT_COLLECTION = "rss_articles"
 BATCH_SIZE = 100
+# Qdrant is the "hot" search window: only articles published in the last N days are embedded, and
+# older points are purged on every run. PostgreSQL keeps every article forever as cold storage.
+# 0 = no limit (embed and keep everything).
+RETENTION_DAYS = int(os.getenv("QDRANT_RETENTION_DAYS", "30") or 0)
+
+
+def retention_cutoff_ts():
+    """Unix time before which articles are outside the Qdrant window (None = no limit)."""
+    return int(time.time()) - RETENTION_DAYS * 86400 if RETENTION_DAYS > 0 else None
 
 
 def init_db(pg_conn):
@@ -204,6 +214,37 @@ def stage_to_postgres(pg_conn, items):
     print(f"[Postgres] Staged batch of {len(records)} articles (Total rows in DB: {total_staged}).")
 
 
+def purge_expired_from_qdrant(pg_conn, q_client):
+    """Delete Qdrant points older than the retention window. PostgreSQL rows are never deleted:
+    only their vector_indexed flag is cleared, so the flag keeps meaning "this article is in Qdrant"
+    (and a longer QDRANT_RETENTION_DAYS later re-embeds them from cold storage)."""
+    cutoff = retention_cutoff_ts()
+    if not cutoff or not q_client.collection_exists(QDRANT_COLLECTION):
+        return
+    try:
+        # An index on the timestamp keeps the range delete (and the portal's time filters) fast.
+        q_client.create_payload_index(QDRANT_COLLECTION, field_name="published_at",
+                                      field_schema=PayloadSchemaType.INTEGER)
+    except Exception:
+        pass  # already exists
+    old = Filter(must=[FieldCondition(key="published_at", range=Range(lt=cutoff))])
+    try:
+        expired = q_client.count(QDRANT_COLLECTION, count_filter=old, exact=True).count
+        if expired:
+            q_client.delete(QDRANT_COLLECTION, points_selector=FilterSelector(filter=old), wait=True)
+        with pg_conn.cursor() as cur:
+            cur.execute("""UPDATE rss_articles SET vector_indexed = FALSE
+                           WHERE vector_indexed = TRUE AND published_at < to_timestamp(%s);""", (cutoff,))
+            unflagged = cur.rowcount
+        pg_conn.commit()
+        print(f"[Qdrant] Retention {RETENTION_DAYS} days: purged {expired} points older than "
+              f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(cutoff))} "
+              f"({unflagged} Postgres rows kept as cold storage).")
+    except Exception as e:
+        pg_conn.rollback()
+        print(f"[Qdrant] Retention purge skipped this run: {e}")
+
+
 def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
     """Processes all unindexed articles in Postgres in batches until empty."""
     # 1. Dynamically probe inference server to get active vector dimension
@@ -264,6 +305,9 @@ def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
         except Exception as e:
             print(f"[Qdrant] Health check notice: {e}")
 
+    cutoff = retention_cutoff_ts()
+    if cutoff:
+        print(f"[Qdrant] Embedding only articles published in the last {RETENTION_DAYS} days.")
     total_vectorized = 0
     circuit_broken = False
     while True:
@@ -273,8 +317,10 @@ def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
                        EXTRACT(EPOCH FROM published_at)::BIGINT AS published_ts
                 FROM rss_articles
                 WHERE vector_indexed = FALSE
+                  AND (%s::BIGINT IS NULL OR published_at >= to_timestamp(%s))
+                ORDER BY published_at DESC
                 LIMIT %s;
-            """, (BATCH_SIZE,))
+            """, (cutoff, cutoff, BATCH_SIZE))
             rows = cur.fetchall()
 
         if not rows:
@@ -375,6 +421,7 @@ def main():
         print(f"\n[Postgres] Finished staging {total_ingested} total unread articles.")
         print("[Qdrant] Commencing vector indexing for all pending records...")
         drain_unvectorized_to_qdrant(http_session, pg_conn, q_client)
+        purge_expired_from_qdrant(pg_conn, q_client)
 
     finally:
         pg_conn.close()

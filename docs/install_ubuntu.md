@@ -116,3 +116,9 @@ Or step by step:
 - **`.env` edits ignored:** services read `.env` at start: `./scripts/k13ctl.sh restart all`.
 - **Time wrong / apt "not valid yet":** `sudo timedatectl set-ntp true`.
 - **`apt update` fails on a third-party repo:** disable that source in `/etc/apt/sources.list.d/`; the installer continues anyway.
+- **Memory keeps growing after using the portal:** the sidebar's **Memory** section shows how much the portal and the OpenVINO server use.
+  *Clear chat history* drops this tab's answers and excerpts; *Reload models* drops the LLM's KV cache (it grows with long RAG prompts).
+  Measure from a terminal (run it before and after using the portal):
+  ```bash
+  ps -eo rss,args | awk '/streamlit run|openvino\/server.py/ && !/awk/ {printf "%7.0f MB  %s\n", $1/1024, ($0 ~ /streamlit/ ? "portal" : "openvino-server")}'
+  ```

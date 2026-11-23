@@ -50,6 +50,30 @@ if HF_TOKEN:
 llm_lock = threading.Lock()
 embed_lock = threading.Lock()
 
+
+def process_rss_mb() -> Optional[float]:
+    """Resident memory of this process in MB (what 'top' shows as RES)."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except Exception:
+        pass
+    return None
+
+
+def release_memory():
+    """Run the garbage collector, then hand freed heap pages back to the OS. Without malloc_trim,
+    glibc keeps freed memory reserved inside the process, so RES stays high after a big request."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
 llm_pipeline = None
 # True when the loaded chat model is a vision-language export (Gemma 3/4 and similar), run via VLMPipeline
 llm_is_vlm = False
@@ -668,6 +692,7 @@ async def health():
         "llm_fallback_reason": llm_fallback_reason,
         "embed_fallback_reason": embed_fallback_reason,
         "llm_pipeline": "VLMPipeline" if llm_is_vlm else "LLMPipeline",
+        "process_rss_mb": process_rss_mb(),
         "current_model": current_llm_repo,
         "model_switch": model_switch_status,
         "models": list(active_models_metadata.keys())
@@ -696,18 +721,48 @@ def diag():
 @app.post("/api/reload")
 @app.get("/api/reload")
 async def reload_models():
-    """Trigger on-demand reload and compilation of LLM and embedding pipelines."""
-    llm_dev, embed_dev = check_inference_devices()
-    try:
-        load_llm_pipeline(llm_dev)
-    except Exception as e:
-        logger.error(f"Manual reload LLM error: {e}")
-    try:
-        load_embed_model(embed_dev)
-    except Exception as e:
-        logger.error(f"Manual reload embedding error: {e}")
-    _update_active_model_metadata()
+    """Reload the CURRENT LLM and embedding model. Also the way to give back memory held by the
+    pipelines (KV cache blocks, compile buffers): the old pipeline is released before the new one
+    loads, so the two are never in memory together."""
+    await asyncio.to_thread(_reload_current_models)
     return await health()
+
+
+def _reload_current_models():
+    global llm_pipeline, embed_model
+    llm_dev, embed_dev = check_inference_devices()
+    with llm_lock:                       # waits for a running generation to finish
+        repo = current_llm_repo
+        llm_pipeline = None
+        release_memory()
+        try:
+            load_llm_pipeline(llm_dev, repo_id=repo)
+        except Exception as e:
+            logger.error(f"Manual reload LLM error: {e}")
+    with embed_lock:
+        repo = current_embed_repo
+        embed_model = None
+        release_memory()
+        try:
+            load_embed_model(embed_dev, repo_id=repo)
+        except Exception as e:
+            logger.error(f"Manual reload embedding error: {e}")
+    _update_active_model_metadata()
+    release_memory()
+
+
+@app.post("/api/free-memory")
+async def free_memory(reload_models: bool = False):
+    """Give unused memory back to the OS. reload_models=true also reloads both models,
+    which drops the LLM's KV cache (the biggest memory user after long RAG prompts)."""
+    before = process_rss_mb()
+    if reload_models:
+        await asyncio.to_thread(_reload_current_models)
+    else:
+        await asyncio.to_thread(release_memory)
+    after = process_rss_mb()
+    logger.info(f"[free-memory] RSS {before} MB -> {after} MB (reload_models={reload_models})")
+    return {"rss_mb_before": before, "rss_mb_after": after, "reloaded": reload_models}
 
 
 @app.post("/api/switch-model")
@@ -748,9 +803,10 @@ async def switch_model(req: SwitchModelRequest):
             return
 
         logger.info(f"[switch-model] Unloading current pipeline ({previous_repo})...")
-        llm_pipeline = None  # release reference so GPU memory can be reclaimed
+        with llm_lock:  # wait for a running generation, so the old model is really gone before the new one loads
+            llm_pipeline = None  # release reference so GPU memory can be reclaimed
+            release_memory()
         import gc
-        gc.collect()
         time.sleep(1) # Give driver a moment to flush memory
 
         llm_dev, _ = check_inference_devices()
@@ -830,9 +886,10 @@ async def switch_embed_model(req: SwitchEmbedModelRequest):
     def _do_embed_switch():
         global embed_model, embed_switch_status
         logger.info(f"[switch-embed-model] Unloading current embedding model ({current_embed_repo})...")
-        embed_model = None  # release reference
+        with embed_lock:
+            embed_model = None  # release reference
+            release_memory()
         import gc
-        gc.collect()
         time.sleep(1) # Give driver a moment to flush memory
 
         _, embed_dev = check_inference_devices()
@@ -910,7 +967,8 @@ async def ollama_chat(req: OllamaChatRequest):
             first_t = [None]
             out_parts = []
             final_stats = {}
-            
+            cancelled = threading.Event()
+
             def streamer(chunk: str) -> bool:
                 # Filter out null bytes and control-character artifacts that
                 # openvino_genai emits when the model hits its KV-cache limit
@@ -920,7 +978,9 @@ async def ollama_chat(req: OllamaChatRequest):
                         first_t[0] = time.time()
                     out_parts.append(chunk)
                     token_queue.put(chunk)
-                return False
+                # True tells OpenVINO GenAI to stop: the client went away (browser closed, portal rerun),
+                # so do not keep the GPU busy and the KV cache full generating text nobody reads.
+                return cancelled.is_set()
 
             def run_inference():
                 try:
@@ -937,29 +997,31 @@ async def ollama_chat(req: OllamaChatRequest):
                     token_queue.put(None)
 
             threading.Thread(target=run_inference, daemon=True).start()
-
-            while True:
-                token = await asyncio.to_thread(token_queue.get)
-                if isinstance(token, dict) and "__stats__" in token:
-                    final_stats = token["__stats__"]
-                    continue
-                if token is None:
-                    # Final done message
+            try:
+                while True:
+                    token = await asyncio.to_thread(token_queue.get)
+                    if isinstance(token, dict) and "__stats__" in token:
+                        final_stats = token["__stats__"]
+                        continue
+                    if token is None:
+                        # Final done message
+                        yield json.dumps({
+                            "model": req.model,
+                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "message": {"role": "assistant", "content": ""},
+                            "done": True,
+                            **final_stats
+                        }) + "\n"
+                        break
+                
                     yield json.dumps({
                         "model": req.model,
                         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "message": {"role": "assistant", "content": ""},
-                        "done": True,
-                        **final_stats
+                        "message": {"role": "assistant", "content": token},
+                        "done": False
                     }) + "\n"
-                    break
-                
-                yield json.dumps({
-                    "model": req.model,
-                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "message": {"role": "assistant", "content": token},
-                    "done": False
-                }) + "\n"
+            finally:
+                cancelled.set()
 
         return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
     else:
@@ -993,6 +1055,8 @@ async def ollama_generate(req: OllamaGenerateRequest):
             first_t = [None]
             out_parts = []
             final_stats = {}
+            cancelled = threading.Event()
+
             def streamer(chunk: str) -> bool:
                 # Filter out null bytes and control-character artifacts that
                 # openvino_genai emits when the model hits its KV-cache limit
@@ -1002,7 +1066,9 @@ async def ollama_generate(req: OllamaGenerateRequest):
                         first_t[0] = time.time()
                     out_parts.append(chunk)
                     token_queue.put(chunk)
-                return False
+                # True tells OpenVINO GenAI to stop: the client went away (browser closed, portal rerun),
+                # so do not keep the GPU busy and the KV cache full generating text nobody reads.
+                return cancelled.is_set()
 
             def run_inference():
                 try:
@@ -1019,28 +1085,30 @@ async def ollama_generate(req: OllamaGenerateRequest):
                     token_queue.put(None)
 
             threading.Thread(target=run_inference, daemon=True).start()
-
-            while True:
-                token = await asyncio.to_thread(token_queue.get)
-                if isinstance(token, dict) and "__stats__" in token:
-                    final_stats = token["__stats__"]
-                    continue
-                if token is None:
+            try:
+                while True:
+                    token = await asyncio.to_thread(token_queue.get)
+                    if isinstance(token, dict) and "__stats__" in token:
+                        final_stats = token["__stats__"]
+                        continue
+                    if token is None:
+                        yield json.dumps({
+                            "model": req.model,
+                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "response": "",
+                            "done": True,
+                            **final_stats
+                        }) + "\n"
+                        break
+                
                     yield json.dumps({
                         "model": req.model,
                         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "response": "",
-                        "done": True,
-                        **final_stats
+                        "response": token,
+                        "done": False
                     }) + "\n"
-                    break
-                
-                yield json.dumps({
-                    "model": req.model,
-                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "response": token,
-                    "done": False
-                }) + "\n"
+            finally:
+                cancelled.set()
 
         return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
     else:

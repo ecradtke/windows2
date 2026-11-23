@@ -368,6 +368,51 @@ h1{{font-size:1.3rem}}h2{{font-size:1.1rem;margin-top:2rem}}.q{{background:#f1f3
 <h2>Answer</h2>{body}{src_html}{stat_html}</body></html>"""
 
 
+# Streamlit re-runs this whole script on every click. Creating a new client on every run left one
+# HTTP connection pool per run behind, so the portal's memory and open sockets kept growing.
+# One shared client per URL for the life of the portal process:
+@st.cache_resource(show_spinner=False)
+def get_qdrant_client(url: str):
+    return QdrantClient(url=url, timeout=30.0)
+
+
+@st.cache_resource(show_spinner=False)
+def get_ollama_client(host: str):
+    return ollama.Client(host=host)
+
+
+def process_rss_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except Exception:
+        pass
+    return None
+
+
+def release_memory():
+    """Garbage-collect and give freed heap pages back to the OS (glibc otherwise keeps them)."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def history_size_mb(messages):
+    """Rough size of the chat history kept for this browser tab (answers + all retrieved excerpts)."""
+    n = 0
+    for m in messages:
+        n += len(m.get("content", "") or "")
+        for sx in m.get("sources") or []:
+            n += len(sx.get("text", "") or "") + len(sx.get("title", "") or "")
+    return n / (1024 * 1024)
+
+
 def html_download_button(question, answer, sources, stats, key):
     st.download_button("💾 Save as HTML", data=answer_to_html(question, answer, sources, stats).encode("utf-8"),
                        file_name=f"report_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html", key=key)
@@ -387,7 +432,7 @@ ollama_url = st.sidebar.text_input(
 
 # Connect to Inference Engine & Query OpenVINO Telemetry
 ollama_api = ollama_url.strip().rstrip('/')
-ollama_client = ollama.Client(host=ollama_api)
+ollama_client = get_ollama_client(ollama_api)
 ollama_connected = False
 available_models = []
 engine_hardware_info = "Intel OpenVINO NPU"
@@ -456,7 +501,7 @@ if db_engine == "Qdrant (Local)":
 
     available_collections = ["rss_articles", "audio_transcripts"]
     try:
-        q_client = QdrantClient(url=qdrant_url, timeout=30.0)
+        q_client = get_qdrant_client(qdrant_url)
         cols_resp = q_client.get_collections()
         fetched_cols = [c.name for c in cols_resp.collections]
         if fetched_cols:
@@ -807,9 +852,36 @@ persona_choice = st.sidebar.selectbox(
     ]
 )
 
-if st.sidebar.button("🗑️ Clear Chat History", use_container_width=True):
+# ------------------------------------------------------------------------------
+# Memory: what is kept, and buttons to clear it
+# ------------------------------------------------------------------------------
+st.sidebar.markdown("---")
+st.sidebar.markdown("### 🧹 Memory")
+_hist = st.session_state.get("messages", [])
+_srv_rss = None
+try:
+    _srv_rss = requests.get(f"{ollama_api.rstrip('/')}/healthz", timeout=3).json().get("process_rss_mb")
+except Exception:
+    pass
+st.sidebar.caption(
+    f"Portal: {process_rss_mb() or '?'} MB · OpenVINO server: {_srv_rss or '?'} MB  \n"
+    f"Chat history in this tab: {len(_hist)} messages, ~{history_size_mb(_hist):.1f} MB of text and excerpts"
+)
+if st.sidebar.button("🗑️ Clear chat history", use_container_width=True,
+                     help="Removes this tab's questions, answers and the retrieved excerpts kept with them, "
+                          "then gives the freed memory back to the system."):
     st.session_state.messages = []
+    release_memory()
     st.rerun()
+if st.sidebar.button("♻️ Reload models (frees GPU / KV-cache memory)", use_container_width=True,
+                     help="Reloads the current LLM and embedding model on the server. Drops the LLM's KV cache, "
+                          "which grows with long RAG prompts. Takes about a minute; chat is unavailable meanwhile."):
+    try:
+        with st.spinner("Reloading models..."):
+            _fr = requests.post(f"{ollama_api.rstrip('/')}/api/free-memory", params={"reload_models": "true"}, timeout=600).json()
+        st.sidebar.success(f"Server memory: {_fr.get('rss_mb_before')} MB → {_fr.get('rss_mb_after')} MB")
+    except Exception as _fe:
+        st.sidebar.error(f"Reload failed: {_fe}")
 
 # ==============================================================================
 # Header & Live Telemetry Metrics

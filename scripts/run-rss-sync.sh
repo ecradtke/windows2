@@ -11,5 +11,6 @@ done
 export EMBEDDING_HOST="http://127.0.0.1:${OV_PORT}" OLLAMA_HOST="http://127.0.0.1:${OV_PORT}"
 export EMBED_MODEL=bge-base-en-v1.5
 export QDRANT_HOST=127.0.0.1 QDRANT_PORT="$QDRANT_PORT"
+export QDRANT_RETENTION_DAYS="$(env_get QDRANT_RETENTION_DAYS 30)"
 export PYTHONUNBUFFERED=1
 exec "$PY" "$BASE_DIR/rss/sync_freshrss.py"
