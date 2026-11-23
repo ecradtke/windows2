@@ -11,6 +11,8 @@ export QDRANT_COLLECTION="$(env_get QDRANT_COLLECTION rss_articles)"
 export DEFAULT_MODEL="$(env_get DEFAULT_MODEL OpenVINO/gemma-4-E4B-it-int4-ov)"
 export TOP_K_MAX="$(env_get TOP_K_MAX 100)" RAG_CONTEXT_TOKEN_BUDGET="$(env_get RAG_CONTEXT_TOKEN_BUDGET 8000)"
 export QUERY_STATS_LOG="$(env_get QUERY_STATS_LOG "${K13_DATA_DIR:-/var/lib/k13}/query_stats.jsonl")"
+# Fewer malloc arenas = less memory left reserved after big requests
+export MALLOC_ARENA_MAX=2
 cd "$BASE_DIR/web"
 exec "$PY" -m streamlit run app.py --server.port "$(env_get WEB_PORT 8501)" --server.address "$(env_get WEB_HOST 0.0.0.0)" \
      --server.headless true --browser.gatherUsageStats false

@@ -17,5 +17,7 @@ export HF_TOKEN="$(env_get HF_TOKEN)"
 export MODELS_DIR="$OV_MODELS_DIR"
 export SERVER_HOST="$OV_HOST" SERVER_PORT="$OV_PORT"
 export ZE_INIT_ALL_DRIVER_TYPES_ENABLE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1
+# Fewer malloc arenas: threaded Python servers otherwise keep many partly-empty heaps reserved
+export MALLOC_ARENA_MAX=2
 mkdir -p "$OV_MODELS_DIR"
 exec "$PY" "$BASE_DIR/openvino/server.py"
