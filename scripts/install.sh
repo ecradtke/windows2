@@ -20,7 +20,7 @@ UNITS_ONLY=false; UPGRADE_QDRANT=false; SKIP_QDRANT=false; KEEP_EMBED=false; WIT
 for a in "$@"; do
   case "$a" in
     --units-only) UNITS_ONLY=true ;; --upgrade-qdrant) UPGRADE_QDRANT=true ;; --skip-qdrant) SKIP_QDRANT=true ;; --keep-embed-model) KEEP_EMBED=true ;; --with-share) WITH_SHARE=true ;; --with-backups) WITH_BACKUPS=true ;; --with-launcher) WITH_LAUNCHER=true ;;
-    -h|--help) sed -n 2,12p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n 2,14p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "Unknown option: $a" ;;
   esac
 done
