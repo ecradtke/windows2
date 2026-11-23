@@ -1,7 +1,7 @@
-# System Architecture & Platform Guidelines: K13 AI Hub on Ubuntu Server (native OpenVINO)
+# System Architecture & Platform Guidelines: K13 AI Hub on Ubuntu Desktop (native OpenVINO)
 
 ## Platform directive
-This deployment runs **natively on Ubuntu Server** (minimal desktop) with **systemd**. There are **no containers**:
+This deployment runs **natively on Ubuntu Desktop** (it also runs on Ubuntu Server) with **systemd**. There are **no containers**:
 never suggest Docker, Compose or `host.docker.internal`. It is **pure Intel OpenVINO, NOT Ollama and NOT llama.cpp**.
 Use bash, systemd and Linux paths.
 

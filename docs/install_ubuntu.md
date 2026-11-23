@@ -1,4 +1,4 @@
-# K13 AI Stack - Install Guide (Ubuntu Server, native OpenVINO)
+# K13 AI Stack - Install Guide (Ubuntu Desktop, native OpenVINO)
 
 You already have **OpenVINO** installed on this machine. This guide wires everything else around it. There are no containers and no llama.cpp:
 one OpenVINO server runs the chat LLM on the GPU and the embeddings on the NPU.
@@ -17,7 +17,7 @@ python3 -c "import openvino_genai; print('genai ok')"                       # ne
 ## 1. Get the project
 ```bash
 sudo mkdir -p /opt/fetch42 && sudo chown $USER:$USER /opt/fetch42
-git clone https://github.com/ecradtke/ubuntuport /opt/fetch42
+git clone https://github.com/ecradtke/ubuntu2 /opt/fetch42
 cd /opt/fetch42
 ```
 A private repo asks for a username and a **personal access token** (fine-grained, `Contents: Read-only`) as the password.
@@ -55,7 +55,7 @@ The first start of `k13-openvino` downloads the LLM (about 5.5 GB for Qwen3-8B) 
 ./scripts/k13ctl.sh status               # LLM and embeddings should show GPU and NPU
 ./scripts/k13ctl.sh test                 # one embedding + one chat reply
 ```
-- **Portal:** `http://<server-ip>:8501` - **Qdrant dashboard:** `http://<server-ip>:6333/dashboard`
+- **Portal:** `http://localhost:8501` on this computer (`http://<this-computer-ip>:8501` from others on your LAN) - **Qdrant dashboard:** `http://localhost:6333/dashboard`
 - **Switch the LLM** in the portal sidebar (it downloads the model if needed). If a model does not fit on the GPU the switch is rolled back and the previous
   model stays loaded. On this hardware the GPU runtime caps at about **6.8 GB**, so Qwen3-8B int4 is the largest that fits. Smaller models: Phi-4 Mini, Llama 3.2 3B, Qwen3 4B.
 - **Check the GPU's limit yourself:**
@@ -80,8 +80,20 @@ Or step by step:
   Open `\\<server-ip>\dropit` on Windows or `smb://<server-ip>/dropit` on a Mac. The password is separate from your Linux login: `sudo smbpasswd e` changes it.
   Remove the share any time with `./scripts/setup-share.sh --remove` (files are kept).
 - **If `/srv/dropit` is a mounted NAS share** the script stops: unmount it and remove its `/etc/fstab` line first.
-- **Backups live on this server's disk**, so also copy them elsewhere now and then.
+- **Backups live on this computer's disk**, so also copy them elsewhere now and then.
 - Downloaded models and the vector data folder are not in the project backup (models re-download; Qdrant is covered by its snapshot).
+
+## 4b. Ubuntu Desktop notes
+- **Sleep stops everything.** By default Ubuntu Desktop suspends after a while on battery or when idle, and the services (and the 5-minute RSS sync) pause with it.
+  If this computer should act like an always-on server, turn off automatic suspend in **Settings > Power**, or block sleep entirely:
+  ```bash
+  sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target     # undo with: sudo systemctl unmask ...
+  ```
+- **App menu icon:** `./scripts/desktop-launcher.sh` (or `./scripts/install.sh --with-launcher`) adds a "K13 AI Hub" entry to the app grid that opens
+  `http://localhost:8501` in your browser. Remove it with `./scripts/desktop-launcher.sh --remove`.
+- **Who can reach the portal:** `WEB_HOST=0.0.0.0` (the default) lets other devices on your LAN open it. Set `WEB_HOST=127.0.0.1` in `.env` to keep it on this computer only,
+  then `./scripts/k13ctl.sh restart web`.
+- The services start at boot, before anyone logs in, exactly as on a server. You do not need to stay logged in for them to keep running.
 
 ## 5. Everyday commands
 | Task | Command |
