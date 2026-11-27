@@ -1,0 +1,21 @@
+# Streamlit settings for the K13 portal (read from web/, the service's working directory).
+# The theme is pinned here so every browser gets the same dark navy look. Without it Streamlit
+# follows the browser/OS light-or-dark preference, which is why the portal looked different
+# from one browser to the next.
+
+[theme]
+base = "dark"
+primaryColor = "#6366f1"
+backgroundColor = "#030712"
+secondaryBackgroundColor = "#0f172a"
+textColor = "#f3f4f6"
+font = "sans serif"
+
+[client]
+# Hides the "Settings" menu, so a browser can't switch the portal to the light theme.
+toolbarMode = "minimal"
+# The portal draws its own navigation links (web/k13_theme.py), so hide Streamlit's page list.
+showSidebarNavigation = false
+
+[browser]
+gatherUsageStats = false

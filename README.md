@@ -14,7 +14,7 @@ A locally hosted RAG platform on Intel hardware, running as plain **systemd serv
 |---|---|---|
 | `k13-openvino` | `openvino/server.py`: Ollama- and OpenAI-compatible API, LLM via `openvino_genai` (GPU), `bge` embeddings (NPU, CPU fallback) | 11434 (this server only by default) |
 | `k13-qdrant` | native Qdrant binary installed by the installer | 6333 / 6334 |
-| `k13-web` | Streamlit portal (chat, search, LLM and embedding model switchers, precise time-range filter) | 8501 |
+| `k13-web` | Streamlit portal (chat, search, LLM and embedding model switchers, precise time-range filter) plus a **Services** page (status, logs, start/stop/restart) | 8501 |
 | `k13-rss-sync` | one-shot sync run by a timer every 5 minutes | - |
 
 ## Quick start
@@ -46,6 +46,13 @@ Full guide (prerequisites, GPU/NPU notes, models, troubleshooting): [docs/instal
 | `setup-share.sh` | Creates the `dropit` folder and shares it over SMB (Samba) to your LAN |
 | `uninstall.sh` | Remove the services (data kept) |
 | `run-*.sh`, `_lib.sh` | What systemd actually launches; read settings from `.env` |
+
+## Portal theme and Services page
+
+- The portal's dark navy theme is pinned in `web/.streamlit/config.toml` and `web/k13_theme.py`, so it looks the same in every browser, whatever the browser's or OS's light/dark setting is.
+- The links at the top of the portal switch between **Research Hub** and **Services** (`http://<server>:8501/services`). The Services page shows each K13 unit's state, Qdrant/OpenVINO health and recent journal logs, with start/stop/restart buttons.
+- The buttons only work for the K13 units: `install.sh` (also `--units-only` and `update.sh`) installs `/etc/sudoers.d/k13-services`, which allows exactly `systemctl --no-block {start|stop|restart} <k13 unit>` and nothing else, and adds your user to `systemd-journal` so the page can read logs. The portal can restart itself but not stop itself.
+- Anyone who can open the portal can use the buttons. If the portal is reachable from your LAN, set `SERVICE_CONTROLS_PIN` in `.env`, or `SERVICE_CONTROLS=off` to show status and logs only.
 
 ## Notes
 - Settings live only in `.env` (gitignored, chmod 600). Quote values with spaces. Re-run `install.sh --units-only` after changing the project path or user.
