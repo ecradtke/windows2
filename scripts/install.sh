@@ -71,6 +71,25 @@ install_units() {
   sudo rm -f /etc/sudoers.d/k13-llm-switch /usr/local/sbin/k13-llm-switch
   sudo systemctl daemon-reload
   ok "Units installed."
+  install_service_controls
+}
+
+# Services page in the portal: a sudoers rule that allows exactly
+# "systemctl --no-block {start|stop|restart} <k13 unit>" (list generated from web/k13_services.py),
+# plus journal read access so the page can show logs.
+install_service_controls() {
+  local tmp
+  tmp="$(mktemp)"
+  if python3 "$BASE_DIR/web/k13_services.py" --sudoers "$USER_NAME" > "$tmp" && sudo visudo -cqf "$tmp"; then
+    sudo install -m 440 -o root -g root "$tmp" /etc/sudoers.d/k13-services
+    ok "Services page controls allowed (/etc/sudoers.d/k13-services)."
+  else
+    warn "Could not install /etc/sudoers.d/k13-services; the Services page will show status and logs but its buttons will fail."
+  fi
+  rm -f "$tmp"
+  if ! id -nG "$USER_NAME" | tr ' ' '\n' | grep -qxE 'systemd-journal|adm'; then
+    sudo usermod -aG systemd-journal "$USER_NAME" && ok "Added $USER_NAME to systemd-journal (the Services page can read logs after the portal restarts)."
+  fi
 }
 
 if $UNITS_ONLY; then install_units; exit 0; fi

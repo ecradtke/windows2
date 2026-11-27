@@ -12,6 +12,8 @@ except ImportError:  # pragma: no cover
 import ollama
 import requests
 
+from k13_theme import apply_theme, header, nav_links
+
 try:
     import chromadb
 except ImportError:
@@ -101,110 +103,8 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Custom CSS for rich dark glassmorphism design
-st.markdown("""
-<style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-
-    html, body, [class*="css"] {
-        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    }
-
-    /* Main background */
-    .stApp {
-        background: radial-gradient(circle at 20% 20%, #111827 0%, #030712 100%);
-        color: #f3f4f6;
-    }
-
-    /* Custom Header Container */
-    .header-box {
-        background: linear-gradient(135deg, rgba(30, 41, 59, 0.7) 0%, rgba(15, 23, 42, 0.8) 100%);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 16px;
-        padding: 24px 32px;
-        margin-bottom: 24px;
-        backdrop-filter: blur(12px);
-        box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
-    }
-
-    .header-title {
-        font-size: 2.1rem;
-        font-weight: 700;
-        background: linear-gradient(90deg, #38bdf8 0%, #818cf8 50%, #c084fc 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin: 0;
-        letter-spacing: -0.02em;
-    }
-
-    .header-subtitle {
-        color: #94a3b8;
-        font-size: 0.95rem;
-        margin-top: 6px;
-        margin-bottom: 0;
-    }
-
-    /* Metric Cards */
-    .metric-card {
-        background: rgba(15, 23, 42, 0.6);
-        border: 1px solid rgba(255, 255, 255, 0.07);
-        border-radius: 12px;
-        padding: 14px 18px;
-        backdrop-filter: blur(8px);
-        transition: transform 0.2s ease, border-color 0.2s ease;
-    }
-    .metric-card:hover {
-        border-color: rgba(99, 102, 241, 0.4);
-        transform: translateY(-2px);
-    }
-    .metric-label {
-        font-size: 0.75rem;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        color: #94a3b8;
-        margin-bottom: 4px;
-    }
-    .metric-value {
-        font-size: 1.25rem;
-        font-weight: 600;
-        color: #f8fafc;
-    }
-    .status-dot {
-        height: 9px;
-        width: 9px;
-        border-radius: 50%;
-        display: inline-block;
-        margin-right: 6px;
-    }
-    .status-online { background-color: #10b981; box-shadow: 0 0 8px #10b981; }
-    .status-offline { background-color: #ef4444; box-shadow: 0 0 8px #ef4444; }
-
-    /* Excerpt Box */
-    .excerpt-card {
-        background: rgba(15, 23, 42, 0.5);
-        border-left: 3px solid #6366f1;
-        border-radius: 6px;
-        padding: 10px 14px;
-        margin-bottom: 12px;
-    }
-
-    /* Quick Prompt Chips */
-    div.stButton > button {
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        background: rgba(30, 41, 59, 0.5);
-        color: #cbd5e1;
-        transition: all 0.2s ease;
-        padding: 6px 14px;
-        font-size: 0.85rem;
-    }
-    div.stButton > button:hover {
-        border-color: #6366f1;
-        color: #ffffff;
-        background: rgba(99, 102, 241, 0.2);
-    }
-</style>
-""", unsafe_allow_html=True)
+# Shared dark navy theme (also pinned in .streamlit/config.toml) and page links
+apply_theme()
 
 # ==============================================================================
 # Environment Configuration & Defaults
@@ -886,12 +786,9 @@ if st.sidebar.button("♻️ Reload models (frees GPU / KV-cache memory)", use_c
 # ==============================================================================
 # Header & Live Telemetry Metrics
 # ==============================================================================
-st.markdown("""
-<div class="header-box">
-    <h1 class="header-title">⚡ K13 AI Intelligence Hub</h1>
-    <p class="header-subtitle">Intel OpenVINO Acceleration (GPU: LLM • NPU: Embeddings) & Neural Vector Search grounded on local Ubuntu services</p>
-</div>
-""", unsafe_allow_html=True)
+nav_links()
+header("⚡ K13 AI Intelligence Hub",
+       "Intel OpenVINO Acceleration (GPU: LLM • NPU: Embeddings) &amp; Neural Vector Search grounded on local Ubuntu services")
 
 col1, col2, col3, col4 = st.columns(4)
 
