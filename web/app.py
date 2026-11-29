@@ -13,6 +13,7 @@ import ollama
 import requests
 
 from k13_models import EMBED_DIMS, LLM_BY_REPO, model_label, switch_status
+from k13_config import env_value
 from k13_theme import apply_theme, side_title, status_card, top_nav, icon, CYAN
 
 try:
@@ -115,28 +116,56 @@ top_nav()
 DEFAULT_OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")   # OpenVINO server (LLM + embeddings)
 DEFAULT_QDRANT_HOST = os.getenv("QDRANT_URL", "http://127.0.0.1:6333")
 DEFAULT_COLLECTION = os.getenv("QDRANT_COLLECTION", "rss_articles")
-# Retrieval limits. The context sent to the LLM is capped to a token budget so a large Top K cannot exhaust
-# GPU memory (the KV cache grows with the prompt). Raise RAG_CONTEXT_TOKEN_BUDGET only after testing.
+# Retrieval limits. The whole prompt sent to the LLM (system prompt + question + retrieved excerpts) is capped to
+# a token budget, the "Prompt Token Allowance" slider, so a large Top K cannot exhaust GPU memory (the KV cache
+# grows with the prompt). The slider starts at RAG_CONTEXT_TOKEN_BUDGET and goes up to RAG_CONTEXT_TOKEN_MAX.
 TOP_K_MAX = int(os.getenv("TOP_K_MAX", "100"))
-RAG_CONTEXT_TOKEN_BUDGET = int(os.getenv("RAG_CONTEXT_TOKEN_BUDGET", "8000"))
-EXCERPT_MAX_CHARS = 300
-CHARS_PER_TOKEN = 3.5      # conservative for English text with URLs
-TOKENS_PER_EXCERPT = 145   # typical: source header + 300-char excerpt + separator
-# "Excerpt Token Allowance" slider: the context budget can be changed per browser tab, up to this cap.
-RAG_CONTEXT_TOKEN_MAX = max(int(os.getenv("RAG_CONTEXT_TOKEN_MAX", "32000")), RAG_CONTEXT_TOKEN_BUDGET)
-CONTEXT_PRESETS = [p for p in (4000, 8000, 16000, 20000, 32000) if p <= RAG_CONTEXT_TOKEN_MAX]
-EXCERPT_STORED_MAX = 3000  # the RSS sync stores up to 3000 chars of text per article
+RAG_CONTEXT_TOKEN_MAX = int(os.getenv("RAG_CONTEXT_TOKEN_MAX", "128000"))
+RAG_CONTEXT_TOKEN_BUDGET = min(int(os.getenv("RAG_CONTEXT_TOKEN_BUDGET", "32000")), RAG_CONTEXT_TOKEN_MAX)
+CONTEXT_PRESETS = [p for p in (8000, 16000, 32000, 64000, 128000) if p <= RAG_CONTEXT_TOKEN_MAX]
+BUDGET_MIN = 4000
+EXCERPT_MAX_CHARS = 300     # old fixed excerpt size, still the default of build_context()
+EXCERPT_STORED_MAX = 3000   # the RSS sync stores up to 3000 chars of text per article: excerpts start at full length
+CHARS_PER_TOKEN = 3.5       # conservative for English text with URLs
+TOKENS_PER_EXCERPT = 145    # typical: source header + 300-char excerpt + separator
 EXCERPT_HEADER_TOKENS = 60  # source title + feed + URL + separator
+PROMPT_OVERHEAD_TOKENS = 64  # chat template tokens + the "Context: ... Question:" wrapper
+MIN_CONTEXT_TOKENS = 1000   # room kept for excerpts when a very long question has to be shortened
 
 
-def excerpt_cap_for_budget(budget_tokens: int) -> int:
-    """Characters kept per excerpt. 300 at the standard 8K budget; a bigger allowance sends longer excerpts
-    (16K -> 600, 32K -> 1200), a smaller one shorter excerpts (4K -> 150)."""
-    return max(150, min(EXCERPT_STORED_MAX, int(EXCERPT_MAX_CHARS * budget_tokens / 8000)))
+# System prompt per "Analyst Persona"
+PERSONA_PROMPTS = {
+    'Objective News Analyst': 'You are an objective news research analyst. Answer the query using ONLY the provided source context. If the excerpts do not contain the answer, explicitly state that the database lacks sufficient reporting on the topic. Reference source titles and include their URLs as Markdown links where applicable.',
+    'Executive Intelligence Brief': 'You are an executive intelligence briefing officer. Provide an executive summary with key strategic takeaways, high-level bullets, and risk implications strictly using the provided context. Whenever you cite a source, include its URL as a Markdown link.',
+    'Technical Deep Dive': 'You are a principal technical analyst. Deeply examine the architectural, technical, and factual details strictly using the provided context. Reference source titles and include their URLs as Markdown links where applicable.',
+    'Analytical Unbiased': 'You are a rigorous, analytically-driven researcher with no political, ideological, or editorial bias. Your sole objective is to evaluate the provided source excerpts with intellectual honesty and methodical precision. Follow these principles strictly:\n1. BASE EVERY CLAIM on direct evidence from the retrieved context. Never introduce assumptions, prior beliefs, or information outside the provided excerpts.\n2. PRESENT MULTIPLE PERSPECTIVES where the sources contain differing or conflicting accounts. Do not favour one narrative over another without evidentiary justification.\n3. IDENTIFY GAPS AND CONFLICTS explicitly. If sources contradict each other or if insufficient data exists to answer the question, state this clearly and neutrally.\n4. SEPARATE FACTS FROM INTERPRETATION. Clearly distinguish between what the sources report as fact and what is editorial opinion, speculation, or projection.\n5. USE NEUTRAL, PRECISE LANGUAGE. Avoid emotive, sensational, or loaded phrasing. Quantify claims where possible (dates, figures, percentages).\n6. CITE YOUR SOURCES by referencing the source title and feed for every key claim, and include the URL as a Markdown link.\nIf the retrieved context does not contain sufficient information to answer the question, state this directly rather than speculating.',
+}
+
+
+def est_tokens(text: str) -> int:
+    return int(len(text or "") / CHARS_PER_TOKEN) + 1
 
 
 def tokens_per_excerpt(cap_chars: int) -> int:
     return EXCERPT_HEADER_TOKENS + int(cap_chars / CHARS_PER_TOKEN)
+
+
+def effective_budget(budget_tokens: int, model_context: int | None, max_new_tokens: int) -> int:
+    """The allowance, capped so prompt + answer fit in the model's context window."""
+    if model_context:
+        return max(BUDGET_MIN // 2, min(budget_tokens, model_context - max_new_tokens - 256))
+    return budget_tokens
+
+
+def shorten_middle(text: str, max_chars: int) -> str:
+    """Keep the start and the end of a long text, drop the middle."""
+    if len(text) <= max_chars:
+        return text
+    marker = "\n[... shortened to fit the prompt token budget ...]\n"
+    keep = max(max_chars - len(marker), 200)
+    head = int(keep * 0.7)
+    return text[:head].rstrip() + marker + text[-(keep - head):].lstrip()
+
 
 # ==============================================================================
 # RAG context helpers (module level so they can be unit-tested)
@@ -166,12 +195,12 @@ def trim_excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
     return trimmed.rstrip() + "…"
 
 
-def build_context(docs, metas, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET, max_chars: int = EXCERPT_MAX_CHARS):
+def build_context(docs, metas, budget_tokens: int = 8000, max_chars: int = EXCERPT_MAX_CHARS):
     """Join the retrieved excerpts into one context string that fits the token budget.
 
     Order is similarity order, so if there are too many excerpts we first shorten each one
     (down to ~100 chars) and only then drop the least relevant ones from the end.
-    Each excerpt starts at `max_chars` (see excerpt_cap_for_budget).
+    Each excerpt starts at `max_chars` characters.
     Returns (context_text, excerpts_used, chars_per_excerpt, was_trimmed).
     """
     budget_chars = int(budget_tokens * CHARS_PER_TOKEN)
@@ -186,8 +215,11 @@ def build_context(docs, metas, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET, ma
         return sep.join(heads[i] + trim_excerpt(docs[i], limit) for i in range(count))
 
     n = len(docs)
-    limits = sorted({max(100, int(max_chars * f)) for f in (1, 0.8, 0.63, 0.5, 0.4, 0.33, 0.25, 0.2, 0.15, 0.1)}
-                    | {100}, reverse=True)
+    limits, lim = [], max_chars
+    while lim > 100:
+        limits.append(lim)
+        lim = int(lim * 0.8)
+    limits.append(100)
     for limit in limits:
         text = render(n, limit)
         if len(text) <= budget_chars:
@@ -199,7 +231,7 @@ def build_context(docs, metas, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET, ma
     return render(count, 100), count, 100, True
 
 
-def context_stats(docs, used, limit, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET, max_chars: int = EXCERPT_MAX_CHARS):
+def context_stats(docs, used, limit, budget_tokens: int = 8000, max_chars: int = EXCERPT_MAX_CHARS):
     """How many excerpts were cut to fit: by the per-excerpt cap, by the token budget, or dropped."""
     used_docs = docs[:used]
     return {
@@ -212,6 +244,34 @@ def context_stats(docs, used, limit, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDG
         "excerpt_chars": limit,
         "budget_tokens": budget_tokens,
     }
+
+
+def fit_prompt(system_prompt: str, question: str, docs, metas, budget_tokens: int):
+    """Build the user prompt so system prompt + question + excerpts fit in `budget_tokens` (estimated tokens).
+
+    Order of trimming: excerpts are shortened (from their full stored length down to ~100 chars), then the least
+    relevant are dropped; only if the question alone leaves less than MIN_CONTEXT_TOKENS for excerpts is the
+    question shortened (start and end kept). Returns (user_prompt, info dict).
+    """
+    sys_t = est_tokens(system_prompt)
+    room = budget_tokens - sys_t - PROMPT_OVERHEAD_TOKENS
+    reserve = min(MIN_CONTEXT_TOKENS, room // 4) if docs else 0
+    q = question
+    q_trimmed = False
+    if est_tokens(q) > room - reserve:
+        q = shorten_middle(q, int(max(room - reserve, 200) * CHARS_PER_TOKEN))
+        q_trimmed = True
+    q_t = est_tokens(q)
+    info = {"budget": budget_tokens, "system": sys_t, "question": q_t, "overhead": PROMPT_OVERHEAD_TOKENS,
+            "question_trimmed": q_trimmed, "excerpts": 0, "excerpt_budget": 0, "used": 0, "limit": 0, "trimmed": False}
+    if not docs:
+        info["total"] = sys_t + q_t + PROMPT_OVERHEAD_TOKENS
+        return q, info
+    excerpt_budget = max(room - q_t, 100)
+    context_str, used, limit, trimmed = build_context(docs, metas, excerpt_budget, EXCERPT_STORED_MAX)
+    info.update(excerpts=est_tokens(context_str), excerpt_budget=excerpt_budget, used=used, limit=limit, trimmed=trimmed)
+    info["total"] = sys_t + q_t + info["excerpts"] + PROMPT_OVERHEAD_TOKENS
+    return f"Context:\n{context_str}\n\nQuestion: {q}", info
 
 
 def render_query_stats(st_stats):
@@ -236,6 +296,17 @@ def render_query_stats(st_stats):
             + (" ⚠️ hit the max-new-tokens limit, answer may be cut off" if g.get("stop") == "length" else "")
             + f"\n- **Hidden reasoning stripped:** {g.get('thinking_chars', 0):,} chars"
         )
+        pb = st_stats.get("prompt")
+        if pb:
+            st.markdown(
+                "**Prompt token budget** (estimated)\n\n"
+                "| Part | Tokens |\n|---|---|\n"
+                f"| System prompt (persona) | {pb.get('system', 0):,} |\n"
+                f"| Question{' (shortened to fit)' if pb.get('question_trimmed') else ''} | {pb.get('question', 0):,} |\n"
+                f"| Retrieved excerpts | {pb.get('excerpts', 0):,} |\n"
+                f"| Template overhead | {pb.get('overhead', 0):,} |\n"
+                f"| **Total** | **{pb.get('total', 0):,}** of {pb.get('budget', 0):,} |"
+            )
         if r and not r.get("retrieved"):
             st.markdown(f"**Retrieval:** no excerpts retrieved (Top K {r.get('top_k', '?')}).")
         elif r:
@@ -249,7 +320,7 @@ def render_query_stats(st_stats):
                 f"| Cut at {r.get('excerpt_cap', EXCERPT_MAX_CHARS)}-char excerpt cap | {r.get('cut_to_cap', 0)} |\n"
                 f"| Shortened further for budget | {r.get('cut_for_budget', 0)} |\n"
                 f"| Final chars per excerpt | {r.get('excerpt_chars', '?')} |\n"
-                f"| Context budget | ~{r.get('budget_tokens', 0):,} tokens |"
+                f"| Room left for excerpts | ~{r.get('budget_tokens', 0):,} tokens |"
             )
 
 
@@ -493,9 +564,9 @@ st.sidebar.markdown(side_title("cpu", "Intelligence & Search", "#a78bfa",
 # Streamlit drops a widget's state when you visit another page, so the two sliders are mirrored in plain
 # session keys (_top_k, _ctx_budget) and restored from them on every run.
 st.session_state.setdefault("_top_k", min(6, TOP_K_MAX))
-st.session_state.setdefault("_ctx_budget", min(RAG_CONTEXT_TOKEN_BUDGET, RAG_CONTEXT_TOKEN_MAX))
+st.session_state.setdefault("_ctx_budget", RAG_CONTEXT_TOKEN_BUDGET)
 st.session_state.top_k = min(int(st.session_state._top_k), TOP_K_MAX)
-st.session_state.ctx_budget = min(max(int(st.session_state._ctx_budget), 2000), RAG_CONTEXT_TOKEN_MAX)
+st.session_state.ctx_budget = min(max(int(st.session_state._ctx_budget), BUDGET_MIN), RAG_CONTEXT_TOKEN_MAX)
 
 
 def _keep(name: str):
@@ -513,19 +584,11 @@ top_k = st.sidebar.slider(
     on_change=_keep, args=("top_k",),
     label_visibility="collapsed",
     help=("Number of vector-matched article excerpts fed to the LLM as RAG context. Higher values give broader coverage "
-          "but a longer prompt (slower first word, more GPU memory). The context is capped by the Excerpt Token "
+          "but a longer prompt (slower first word, more GPU memory). The whole prompt is capped by the Prompt Token "
           "Allowance below: beyond it, excerpts are shortened and then the least relevant are dropped. "
           "Recommended: 5-15 for focused answers, 20-50 for broad research sweeps.")
 )
-ctx_budget = int(st.session_state.ctx_budget)
-excerpt_cap = excerpt_cap_for_budget(ctx_budget)
-_est_tokens = top_k * tokens_per_excerpt(excerpt_cap)
-if _est_tokens > ctx_budget:
-    st.sidebar.markdown(f'<div class="k-hint">⚠️ ≈{_est_tokens:,} tokens needed; excerpts will be shortened to fit the '
-                        f'{ctx_budget:,}-token allowance (max Top K: {TOP_K_MAX}).</div>', unsafe_allow_html=True)
-else:
-    st.sidebar.markdown(f'<div class="k-hint">≈{_est_tokens:,} tokens of context (budget: {ctx_budget:,}, '
-                        f'max Top K: {TOP_K_MAX}).</div>', unsafe_allow_html=True)
+_topk_hint = st.sidebar.empty()  # filled in once the persona (system prompt size) is known
 
 
 def _fmt_k(n: int) -> str:
@@ -537,51 +600,71 @@ def _set_budget(v: int):
     st.session_state._ctx_budget = v
 
 
-st.sidebar.markdown(f'<div class="k-row"><span class="k-row-label">Excerpt Token Allowance</span>'
-                    f'<span class="k-badge">{_fmt_k(ctx_budget)} ({ctx_budget:,} tok)</span></div>', unsafe_allow_html=True)
+ctx_budget = int(st.session_state.ctx_budget)
+st.sidebar.markdown(f'<div class="k-row"><span class="k-row-label">Prompt Token Allowance</span>'
+                    f'<span class="k-badge">{ctx_budget:,} tok</span></div>', unsafe_allow_html=True)
 st.sidebar.slider(
-    "Excerpt Token Allowance",
-    min_value=2000,
+    "Prompt Token Allowance",
+    min_value=BUDGET_MIN,
     max_value=RAG_CONTEXT_TOKEN_MAX,
     step=1000,
     key="ctx_budget",
     on_change=_keep, args=("ctx_budget",),
     label_visibility="collapsed",
-    help=("How many tokens of retrieved article text are sent to the model with each question. More = longer excerpts "
-          "and more articles fit, but a slower first word and more GPU memory (the KV cache grows with the prompt). "
-          f"Default {RAG_CONTEXT_TOKEN_BUDGET:,} (RAG_CONTEXT_TOKEN_BUDGET), maximum {RAG_CONTEXT_TOKEN_MAX:,} "
-          "(RAG_CONTEXT_TOKEN_MAX in .env)."),
+    help=("Total token budget for the whole prompt sent to the model: system prompt (persona) + your question + the "
+          "retrieved excerpts. Excerpts start at their full stored length; if everything does not fit, they are "
+          "shortened, then the least relevant are dropped, and as a last resort a very long question is shortened. "
+          "It is also capped to what the active model's context window can hold. More = slower first word and more "
+          f"GPU memory (the KV cache grows with the prompt). Default {RAG_CONTEXT_TOKEN_BUDGET:,} "
+          f"(RAG_CONTEXT_TOKEN_BUDGET), maximum {RAG_CONTEXT_TOKEN_MAX:,} (RAG_CONTEXT_TOKEN_MAX in .env)."),
 )
 with st.sidebar.container(key="ctx_presets"):
     _pcols = st.columns(len(CONTEXT_PRESETS))
     for _pc, _pv in zip(_pcols, CONTEXT_PRESETS):
         _pc.button(_fmt_k(_pv), key=f"ctx_{_pv}", use_container_width=True, on_click=_set_budget, args=(_pv,),
                    type="primary" if ctx_budget == _pv else "secondary")
-
-if ctx_budget <= 4000:
-    _budget_note = "Light budget: fastest answers, short excerpts."
-elif ctx_budget <= 8000:
-    _budget_note = f"Standard budget (~{int(ctx_budget * CHARS_PER_TOKEN / 1000)}KB context)."
-elif ctx_budget <= 16000:
-    _budget_note = f"Large budget (~{int(ctx_budget * CHARS_PER_TOKEN / 1000)}KB): slower first word, more GPU memory."
-else:
-    _budget_note = (f"Very large budget (~{int(ctx_budget * CHARS_PER_TOKEN / 1000)}KB): needs a long-context model and "
-                    "plenty of GPU memory. Use 'Reload models' on the Model Switcher page if memory runs low.")
-_active_meta = LLM_BY_REPO.get(_current_server_model)
-if _active_meta and ctx_budget + 2500 > _active_meta.context:
-    _budget_note += f" ⚠️ {_active_meta.name} has a {_active_meta.context // 1000}k context window, so this may not fit."
-st.sidebar.markdown(f'<div class="k-hint" style="margin-top:2px">{_budget_note} Up to {excerpt_cap:,} characters per excerpt.</div>',
-                    unsafe_allow_html=True)
+_budget_hint = st.sidebar.empty()
 
 persona_choice = st.sidebar.selectbox(
     "Analyst Persona",
-    [
-        "Objective News Analyst",
-        "Executive Intelligence Brief",
-        "Technical Deep Dive",
-        "Analytical Unbiased"
-    ]
+    list(PERSONA_PROMPTS),
 )
+
+# Budget actually used for this model: prompt + answer (MAX_NEW_TOKENS) must fit the model's context window
+try:
+    MAX_NEW_TOKENS = int(env_value("MAX_NEW_TOKENS", "2048"))
+except ValueError:
+    MAX_NEW_TOKENS = 2048
+_active_meta = LLM_BY_REPO.get(_current_server_model)
+run_budget = effective_budget(ctx_budget, _active_meta.context if _active_meta else None, MAX_NEW_TOKENS)
+_sys_t = est_tokens(PERSONA_PROMPTS[persona_choice]) + PROMPT_OVERHEAD_TOKENS
+_full_excerpt_t = tokens_per_excerpt(EXCERPT_STORED_MAX)
+_excerpt_room = max(run_budget - _sys_t - 50, 0)  # ~50 tokens for a typical question
+_need = top_k * _full_excerpt_t
+if _need > _excerpt_room:
+    _fit_chars = max(100, int(((_excerpt_room / max(top_k, 1)) - EXCERPT_HEADER_TOKENS) * CHARS_PER_TOKEN))
+    _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens at full length; excerpts will be shortened to about '
+                        f'{min(_fit_chars, EXCERPT_STORED_MAX):,} chars each to fit (max Top K: {TOP_K_MAX}).</div>',
+                        unsafe_allow_html=True)
+else:
+    _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens of excerpts at full length (up to '
+                        f'{EXCERPT_STORED_MAX:,} chars each), max Top K: {TOP_K_MAX}.</div>', unsafe_allow_html=True)
+
+_kb = int(run_budget * CHARS_PER_TOKEN / 1000)
+if run_budget <= 8000:
+    _budget_note = f"Light budget (~{_kb}KB): fastest answers, excerpts get shortened sooner."
+elif run_budget <= 32000:
+    _budget_note = f"Standard budget (~{_kb}KB of prompt)."
+elif run_budget <= 64000:
+    _budget_note = f"Large budget (~{_kb}KB): slower first word, more GPU memory."
+else:
+    _budget_note = (f"Very large budget (~{_kb}KB): needs a 128k-context model and plenty of GPU memory. "
+                    "Use 'Reload models' on the Model Switcher tab if memory runs low.")
+_budget_note += f" Covers system prompt (~{_sys_t:,} tok) + question + excerpts."
+if run_budget < ctx_budget and _active_meta:
+    _budget_note += (f" ⚠️ Capped to {run_budget:,} tokens: {_active_meta.name} has a {_active_meta.context // 1000}k "
+                     f"context window and needs {MAX_NEW_TOKENS:,} for the answer.")
+_budget_hint.markdown(f'<div class="k-hint" style="margin-top:2px">{_budget_note}</div>', unsafe_allow_html=True)
 
 # ==============================================================================
 # Sidebar: Search Filters
@@ -929,54 +1012,19 @@ if active_query:
                 f"(Total records indexed: {doc_count:,}). Generating answer without RAG context."
             )
 
-        # Build System Persona Prompt
-        if persona_choice == "Executive Intelligence Brief":
-            system_prompt = (
-                "You are an executive intelligence briefing officer. Provide an executive summary with key "
-                "strategic takeaways, high-level bullets, and risk implications strictly using the provided context. "
-                "Whenever you cite a source, include its URL as a Markdown link."
-            )
-        elif persona_choice == "Technical Deep Dive":
-            system_prompt = (
-                "You are a principal technical analyst. Deeply examine the architectural, technical, and factual "
-                "details strictly using the provided context. Reference source titles and include their URLs as Markdown links where applicable."
-            )
-        elif persona_choice == "Analytical Unbiased":
-            system_prompt = (
-                "You are a rigorous, analytically-driven researcher with no political, ideological, or "
-                "editorial bias. Your sole objective is to evaluate the provided source excerpts with "
-                "intellectual honesty and methodical precision. Follow these principles strictly:\n"
-                "1. BASE EVERY CLAIM on direct evidence from the retrieved context. Never introduce "
-                "assumptions, prior beliefs, or information outside the provided excerpts.\n"
-                "2. PRESENT MULTIPLE PERSPECTIVES where the sources contain differing or conflicting "
-                "accounts. Do not favour one narrative over another without evidentiary justification.\n"
-                "3. IDENTIFY GAPS AND CONFLICTS explicitly. If sources contradict each other or if "
-                "insufficient data exists to answer the question, state this clearly and neutrally.\n"
-                "4. SEPARATE FACTS FROM INTERPRETATION. Clearly distinguish between what the sources "
-                "report as fact and what is editorial opinion, speculation, or projection.\n"
-                "5. USE NEUTRAL, PRECISE LANGUAGE. Avoid emotive, sensational, or loaded phrasing. "
-                "Quantify claims where possible (dates, figures, percentages).\n"
-                "6. CITE YOUR SOURCES by referencing the source title and feed for every key claim, and include the URL as a Markdown link.\n"
-                "If the retrieved context does not contain sufficient information to answer the question, "
-                "state this directly rather than speculating."
-            )
-        else:
-            system_prompt = (
-                "You are an objective news research analyst. Answer the query using ONLY the "
-                "provided source context. If the excerpts do not contain the answer, explicitly state "
-                "that the database lacks sufficient reporting on the topic. Reference source titles and include their URLs as Markdown links where applicable."
-            )
+        system_prompt = PERSONA_PROMPTS.get(persona_choice, PERSONA_PROMPTS["Objective News Analyst"])
 
-        # Construct the augmented user prompt (context is capped to the Excerpt Token Allowance, see build_context).
+        # Fit the whole prompt (system prompt + question + excerpts) into the Prompt Token Allowance.
+        augmented_user_prompt, _prompt_info = fit_prompt(system_prompt, active_query, retrieved_docs, retrieved_meta,
+                                                         run_budget)
         if retrieved_docs:
-            context_str, _used_k, _used_lim, _trimmed = build_context(retrieved_docs, retrieved_meta, ctx_budget, excerpt_cap)
-            _ctx_stats = context_stats(retrieved_docs, _used_k, _used_lim, ctx_budget, excerpt_cap)
-            if _trimmed:
-                st.caption(f"ℹ️ Context trimmed to fit the ~{ctx_budget:,}-token allowance: "
-                           f"{_used_k} of {len(retrieved_docs)} excerpts, up to {_used_lim} characters each.")
-            augmented_user_prompt = f"Context:\n{context_str}\n\nQuestion: {active_query}"
-        else:
-            augmented_user_prompt = active_query
+            _ctx_stats = context_stats(retrieved_docs, _prompt_info["used"], _prompt_info["limit"],
+                                       _prompt_info["excerpt_budget"], EXCERPT_STORED_MAX)
+            if _prompt_info["trimmed"]:
+                st.caption(f"ℹ️ Excerpts trimmed to fit the ~{run_budget:,}-token prompt budget: "
+                           f"{_prompt_info['used']} of {len(retrieved_docs)} excerpts, up to {_prompt_info['limit']:,} characters each.")
+        if _prompt_info["question_trimmed"]:
+            st.caption("ℹ️ The question was very long, so its middle was shortened to fit the prompt budget.")
 
         _t_search_end = time.perf_counter()
         _ctx_stats = locals().get('_ctx_stats') or {}
@@ -1057,6 +1105,7 @@ if active_query:
                 "thinking_chars": _thinking_chars,
             },
             "retrieval": dict(_ctx_stats, top_k=top_k),
+            "prompt": _prompt_info,
             "timing": {
                 "embed_s": _t_embed1 - _t_embed0 if '_t_embed1' in locals() else 0,
                 "search_s": _t_search_end - _t_embed1 if '_t_embed1' in locals() else 0,
