@@ -56,7 +56,7 @@ The first start of `k13-openvino` downloads the LLM (about 6.5 GB for Gemma 4 E4
 ./scripts/k13ctl.sh test                 # one embedding + one chat reply
 ```
 - **Portal:** `http://localhost:8501` on this computer (`http://<this-computer-ip>:8501` from others on your LAN) - **Qdrant dashboard:** `http://localhost:6333/dashboard`
-- **Switch the LLM** in the portal sidebar (it downloads the model if needed). If a model does not fit on the GPU the switch is rolled back and the previous
+- **Switch the LLM** on the portal's **Model Switcher** tab (it downloads the model if needed). If a model does not fit on the GPU the switch is rolled back and the previous
   model stays loaded. On this hardware the GPU runtime caps at about **6.8 GB**, so Qwen3-8B int4 is the largest that fits. Smaller models: Phi-4 Mini, Llama 3.2 3B, Qwen3 4B.
 - **Check the GPU's limit yourself:**
   ```bash
@@ -116,8 +116,8 @@ Or step by step:
 - **`.env` edits ignored:** services read `.env` at start: `./scripts/k13ctl.sh restart all`.
 - **Time wrong / apt "not valid yet":** `sudo timedatectl set-ntp true`.
 - **`apt update` fails on a third-party repo:** disable that source in `/etc/apt/sources.list.d/`; the installer continues anyway.
-- **Memory keeps growing after using the portal:** the sidebar's **Memory** section shows how much the portal and the OpenVINO server use.
-  *Clear chat history* drops this tab's answers and excerpts; *Reload models* drops the LLM's KV cache (it grows with long RAG prompts).
+- **Memory keeps growing after using the portal:** the bottom of the Intelligence RAG sidebar shows how much the portal and the OpenVINO server use.
+  *Clear Chat History* drops this tab's answers and excerpts; *Reload models* (Model Switcher tab) drops the LLM's KV cache (it grows with long RAG prompts).
   Measure from a terminal (run it before and after using the portal):
   ```bash
   ps -eo rss,args | awk '/streamlit run|openvino\/server.py/ && !/awk/ {printf "%7.0f MB  %s\n", $1/1024, ($0 ~ /streamlit/ ? "portal" : "openvino-server")}'
