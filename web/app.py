@@ -12,7 +12,8 @@ except ImportError:  # pragma: no cover
 import ollama
 import requests
 
-from k13_theme import apply_theme, header, nav_links
+from k13_models import EMBED_DIMS, LLM_BY_REPO, model_label, switch_status
+from k13_theme import apply_theme, side_title, status_card, top_nav, icon, CYAN
 
 try:
     import chromadb
@@ -104,7 +105,8 @@ st.set_page_config(
 )
 
 # Shared dark navy theme (also pinned in .streamlit/config.toml) and page links
-apply_theme()
+apply_theme(sidebar=True)
+top_nav()
 
 # ==============================================================================
 # Environment Configuration & Defaults
@@ -120,6 +122,21 @@ RAG_CONTEXT_TOKEN_BUDGET = int(os.getenv("RAG_CONTEXT_TOKEN_BUDGET", "8000"))
 EXCERPT_MAX_CHARS = 300
 CHARS_PER_TOKEN = 3.5      # conservative for English text with URLs
 TOKENS_PER_EXCERPT = 145   # typical: source header + 300-char excerpt + separator
+# "Excerpt Token Allowance" slider: the context budget can be changed per browser tab, up to this cap.
+RAG_CONTEXT_TOKEN_MAX = max(int(os.getenv("RAG_CONTEXT_TOKEN_MAX", "32000")), RAG_CONTEXT_TOKEN_BUDGET)
+CONTEXT_PRESETS = [p for p in (4000, 8000, 16000, 20000, 32000) if p <= RAG_CONTEXT_TOKEN_MAX]
+EXCERPT_STORED_MAX = 3000  # the RSS sync stores up to 3000 chars of text per article
+EXCERPT_HEADER_TOKENS = 60  # source title + feed + URL + separator
+
+
+def excerpt_cap_for_budget(budget_tokens: int) -> int:
+    """Characters kept per excerpt. 300 at the standard 8K budget; a bigger allowance sends longer excerpts
+    (16K -> 600, 32K -> 1200), a smaller one shorter excerpts (4K -> 150)."""
+    return max(150, min(EXCERPT_STORED_MAX, int(EXCERPT_MAX_CHARS * budget_tokens / 8000)))
+
+
+def tokens_per_excerpt(cap_chars: int) -> int:
+    return EXCERPT_HEADER_TOKENS + int(cap_chars / CHARS_PER_TOKEN)
 
 # ==============================================================================
 # RAG context helpers (module level so they can be unit-tested)
@@ -149,11 +166,12 @@ def trim_excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
     return trimmed.rstrip() + "…"
 
 
-def build_context(docs, metas, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET):
+def build_context(docs, metas, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET, max_chars: int = EXCERPT_MAX_CHARS):
     """Join the retrieved excerpts into one context string that fits the token budget.
 
     Order is similarity order, so if there are too many excerpts we first shorten each one
     (down to ~100 chars) and only then drop the least relevant ones from the end.
+    Each excerpt starts at `max_chars` (see excerpt_cap_for_budget).
     Returns (context_text, excerpts_used, chars_per_excerpt, was_trimmed).
     """
     budget_chars = int(budget_tokens * CHARS_PER_TOKEN)
@@ -168,10 +186,12 @@ def build_context(docs, metas, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET):
         return sep.join(heads[i] + trim_excerpt(docs[i], limit) for i in range(count))
 
     n = len(docs)
-    for limit in (EXCERPT_MAX_CHARS, 240, 190, 150, 120, 100):
+    limits = sorted({max(100, int(max_chars * f)) for f in (1, 0.8, 0.63, 0.5, 0.4, 0.33, 0.25, 0.2, 0.15, 0.1)}
+                    | {100}, reverse=True)
+    for limit in limits:
         text = render(n, limit)
         if len(text) <= budget_chars:
-            return text, n, limit, limit < EXCERPT_MAX_CHARS
+            return text, n, limit, limit < max_chars
     # still too long at the minimum excerpt size: keep the most relevant ones that fit
     count = n
     while count > 1 and len(render(count, 100)) > budget_chars:
@@ -179,15 +199,16 @@ def build_context(docs, metas, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET):
     return render(count, 100), count, 100, True
 
 
-def context_stats(docs, used, limit, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET):
+def context_stats(docs, used, limit, budget_tokens: int = RAG_CONTEXT_TOKEN_BUDGET, max_chars: int = EXCERPT_MAX_CHARS):
     """How many excerpts were cut to fit: by the per-excerpt cap, by the token budget, or dropped."""
     used_docs = docs[:used]
     return {
         "retrieved": len(docs),
         "used": used,
         "dropped": len(docs) - used,
-        "cut_to_cap": sum(1 for d in used_docs if len(d) > EXCERPT_MAX_CHARS),
-        "cut_for_budget": sum(1 for d in used_docs if len(d) > limit) if limit < EXCERPT_MAX_CHARS else 0,
+        "cut_to_cap": sum(1 for d in used_docs if len(d) > max_chars),
+        "cut_for_budget": sum(1 for d in used_docs if len(d) > limit) if limit < max_chars else 0,
+        "excerpt_cap": max_chars,
         "excerpt_chars": limit,
         "budget_tokens": budget_tokens,
     }
@@ -225,7 +246,7 @@ def render_query_stats(st_stats):
                 f"| Excerpts retrieved | {r.get('retrieved', 0)} |\n"
                 f"| Excerpts sent to the model | {r.get('used', 0)} |\n"
                 f"| Dropped (over token budget) | {r.get('dropped', 0)} |\n"
-                f"| Cut at {EXCERPT_MAX_CHARS}-char excerpt cap | {r.get('cut_to_cap', 0)} |\n"
+                f"| Cut at {r.get('excerpt_cap', EXCERPT_MAX_CHARS)}-char excerpt cap | {r.get('cut_to_cap', 0)} |\n"
                 f"| Shortened further for budget | {r.get('cut_for_budget', 0)} |\n"
                 f"| Final chars per excerpt | {r.get('excerpt_chars', '?')} |\n"
                 f"| Context budget | ~{r.get('budget_tokens', 0):,} tokens |"
@@ -318,35 +339,40 @@ def html_download_button(question, answer, sources, stats, key):
                        file_name=f"report_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html", key=key)
 
 DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "OpenVINO/gemma-4-E4B-it-int4-ov")
+DEFAULT_EMBED_MODEL = "BAAI/bge-base-en-v1.5"
+_esc = __import__("html").escape
 
 # ==============================================================================
-# Sidebar Configuration
+# Sidebar: Cluster Endpoints
 # ==============================================================================
-st.sidebar.markdown("### ⚙️ Cluster Endpoints")
+st.sidebar.markdown(side_title("sliders", "Cluster Endpoints"), unsafe_allow_html=True)
 
 ollama_url = st.sidebar.text_input(
     "Inference Server URL",
     value=DEFAULT_OLLAMA_HOST,
-    help="URL of the OpenVINO NPU / Ollama-compatible server on this server"
+    help="URL of the OpenVINO server (Ollama-compatible API) on this machine"
 )
+st.sidebar.markdown(f'<div class="k-hint">FastAPI OpenVINO server (:{ollama_url.rstrip("/").rsplit(":", 1)[-1]})</div>',
+                    unsafe_allow_html=True)
 
 # Connect to Inference Engine & Query OpenVINO Telemetry
 ollama_api = ollama_url.strip().rstrip('/')
 ollama_client = get_ollama_client(ollama_api)
 ollama_connected = False
 available_models = []
-engine_hardware_info = "Intel OpenVINO NPU"
+engine_hardware_info = "Intel OpenVINO"
 is_openvino = False
 llm_hw = "GPU"
 embed_hw = "NPU"
+_health = {}
 
 try:
-    h_resp = requests.get(f"{ollama_api.rstrip('/')}/healthz", timeout=3)
+    h_resp = requests.get(f"{ollama_api}/healthz", timeout=3)
     if h_resp.status_code == 200:
         is_openvino = True
-        h_json = h_resp.json()
-        llm_hw = h_json.get("llm_hardware", "GPU")
-        embed_hw = h_json.get("embed_hardware", "NPU")
+        _health = h_resp.json()
+        llm_hw = _health.get("llm_hardware", "GPU")
+        embed_hw = _health.get("embed_hardware", "NPU")
         engine_hardware_info = f"OpenVINO ({llm_hw} • {embed_hw})"
 except Exception:
     pass
@@ -355,38 +381,38 @@ try:
     models_resp = ollama_client.list()
     models_list = models_resp.get("models", []) if isinstance(models_resp, dict) else getattr(models_resp, "models", [])
     available_models = [
-        m.get("name", m.get("model", "")) if isinstance(m, dict) else getattr(m, "model", getattr(m, "name", "")) 
+        m.get("name", m.get("model", "")) if isinstance(m, dict) else getattr(m, "model", getattr(m, "name", ""))
         for m in models_list
     ]
     available_models = [m for m in available_models if m]
-    if available_models:
-        ollama_connected = True
-    else:
-        available_models = ["OpenVINO-Phi-3.5-mini-instruct-int4-ov", "OpenVINO-Llama-3.2-3B-NPU", "llama3.2:latest"]
+    ollama_connected = bool(available_models) or is_openvino
 except Exception:
-    available_models = ["OpenVINO-Phi-3.5-mini-instruct-int4-ov", "OpenVINO-Llama-3.2-3B-NPU", "llama3.2:latest"]
+    ollama_connected = is_openvino
 
 if is_openvino and llm_hw == "CPU":
     st.sidebar.warning("⚠️ LLM is currently running on CPU fallback.")
     if st.sidebar.button("⚡ Force Reload on GPU", use_container_width=True, key="btn_reload_gpu"):
         try:
-            requests.post(f"{ollama_api.rstrip('/')}/api/reload", timeout=15)
+            requests.post(f"{ollama_api}/api/reload", timeout=15)
             time.sleep(1)
             st.rerun()
         except Exception as _re:
             st.sidebar.error(f"Reload error: {_re}")
 
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 🗄️ Vector Database Engine")
-
-db_engine = st.sidebar.radio(
-    "Active Database",
-    ["Qdrant (Local)", "ChromaDB (Local File)"],
-    index=0
-)
+# Active database: two-button switch like the original design
+st.sidebar.markdown('<div class="k-row-label" style="margin-top:4px">Active Database</div>', unsafe_allow_html=True)
+st.session_state.setdefault("db_engine", "Qdrant")
+_dbc1, _dbc2 = st.sidebar.columns(2)
+for _col, _name in ((_dbc1, "Qdrant"), (_dbc2, "ChromaDB")):
+    if _col.button(_name, key=f"db_{_name}", use_container_width=True,
+                   type="primary" if st.session_state.db_engine == _name else "secondary"):
+        st.session_state.db_engine = _name
+        st.rerun()
+db_engine = "Qdrant (Local)" if st.session_state.db_engine == "Qdrant" else "ChromaDB (Local File)"
 
 q_client = None
 qdrant_connected = False
+qdrant_error = ""
 chroma_connected = False
 doc_count = 0
 selected_collection = DEFAULT_COLLECTION
@@ -396,7 +422,7 @@ if db_engine == "Qdrant (Local)":
     qdrant_url = st.sidebar.text_input(
         "Qdrant URL",
         value=DEFAULT_QDRANT_HOST,
-        help="URL of the Qdrant REST API on this server"
+        help="URL of the Qdrant REST API on this machine"
     )
 
     available_collections = ["rss_articles", "audio_transcripts"]
@@ -404,18 +430,19 @@ if db_engine == "Qdrant (Local)":
         q_client = get_qdrant_client(qdrant_url)
         cols_resp = q_client.get_collections()
         fetched_cols = [c.name for c in cols_resp.collections]
+        qdrant_connected = True
         if fetched_cols:
             available_collections = fetched_cols
-            qdrant_connected = True
-    except Exception:
-        pass
+    except Exception as _qe:
+        qdrant_error = str(_qe).splitlines()[0][:80] if str(_qe) else type(_qe).__name__
 
-    # Ensure rss_articles is default index
+    _labels = {"rss_articles": "rss_articles (News & Feeds)", "audio_transcripts": "audio_transcripts (Whisper)"}
     default_idx = available_collections.index("rss_articles") if "rss_articles" in available_collections else 0
     selected_collection = st.sidebar.selectbox(
         "Qdrant Collection",
         available_collections,
         index=default_idx,
+        format_func=lambda c: _labels.get(c, c),
         help="Select 'rss_articles' for the news items, or 'audio_transcripts' for Whisper transcripts."
     )
 
@@ -427,30 +454,12 @@ if db_engine == "Qdrant (Local)":
             doc_count = 0
 
         # Ensure payload indexes exist for filtering (idempotent — safe to call every time)
-        try:
-            q_client.create_payload_index(
-                collection_name=selected_collection,
-                field_name="published_at",
-                field_schema=PayloadSchemaType.INTEGER
-            )
-        except Exception:
-            pass
-        try:
-            q_client.create_payload_index(
-                collection_name=selected_collection,
-                field_name="feed",
-                field_schema=PayloadSchemaType.KEYWORD
-            )
-        except Exception:
-            pass
-        try:
-            q_client.create_payload_index(
-                collection_name=selected_collection,
-                field_name="group",
-                field_schema=PayloadSchemaType.KEYWORD
-            )
-        except Exception:
-            pass
+        for _field, _schema in (("published_at", PayloadSchemaType.INTEGER), ("feed", PayloadSchemaType.KEYWORD),
+                                ("group", PayloadSchemaType.KEYWORD)):
+            try:
+                q_client.create_payload_index(collection_name=selected_collection, field_name=_field, field_schema=_schema)
+            except Exception:
+                pass
 
 else:
     chroma_path = st.sidebar.text_input("Chroma DB Path", value="./chroma_news_db")
@@ -463,208 +472,122 @@ else:
             chroma_connected = True
         except Exception as e:
             st.sidebar.error(f"ChromaDB Error: {e}")
+    else:
+        st.sidebar.caption("chromadb is not installed in the portal's venv.")
 
+# Live model state from the inference server (switching itself is on the Model Switcher page)
+_current_server_model, _switch_state, _switch_error = switch_status(ollama_api, "llm", DEFAULT_LLM_MODEL)
+_current_embed_model, _embed_switch_state, _ = switch_status(ollama_api, "embed", DEFAULT_EMBED_MODEL)
+if _switch_state == "loading":
+    st.sidebar.info("⏳ The server is switching models. Chat returns 503 until it finishes.")
+elif _switch_state == "error" and _switch_error:
+    st.sidebar.error(f"❌ Last model switch failed: {_switch_error}")
+
+# ==============================================================================
+# Sidebar: Intelligence & Search
+# ==============================================================================
 st.sidebar.markdown("---")
-st.sidebar.markdown("### 🧠 Intelligence & Search")
+st.sidebar.markdown(side_title("cpu", "Intelligence & Search", "#a78bfa",
+                               link='<a href="models" target="_self">Manage</a>'), unsafe_allow_html=True)
+
+# Streamlit drops a widget's state when you visit another page, so the two sliders are mirrored in plain
+# session keys (_top_k, _ctx_budget) and restored from them on every run.
+st.session_state.setdefault("_top_k", min(6, TOP_K_MAX))
+st.session_state.setdefault("_ctx_budget", min(RAG_CONTEXT_TOKEN_BUDGET, RAG_CONTEXT_TOKEN_MAX))
+st.session_state.top_k = min(int(st.session_state._top_k), TOP_K_MAX)
+st.session_state.ctx_budget = min(max(int(st.session_state._ctx_budget), 2000), RAG_CONTEXT_TOKEN_MAX)
+
+
+def _keep(name: str):
+    st.session_state["_" + name] = st.session_state[name]
+
+
+st.sidebar.markdown(f'<div class="k-row"><span class="k-row-label">Excerpts to Retrieve (Top K)</span>'
+                    f'<span class="k-badge">{st.session_state.top_k}</span></div>', unsafe_allow_html=True)
 top_k = st.sidebar.slider(
     "Excerpts to Retrieve (Top K)",
     min_value=1,
     max_value=TOP_K_MAX,
-    value=min(6, TOP_K_MAX),
     step=1,
+    key="top_k",
+    on_change=_keep, args=("top_k",),
+    label_visibility="collapsed",
     help=("Number of vector-matched article excerpts fed to the LLM as RAG context. Higher values give broader coverage "
-          "but a longer prompt (slower first word, more GPU memory). The context is capped at "
-          f"{RAG_CONTEXT_TOKEN_BUDGET:,} tokens: beyond that, excerpts are shortened and then the least relevant are dropped. "
+          "but a longer prompt (slower first word, more GPU memory). The context is capped by the Excerpt Token "
+          "Allowance below: beyond it, excerpts are shortened and then the least relevant are dropped. "
           "Recommended: 5-15 for focused answers, 20-50 for broad research sweeps.")
 )
-_est_tokens = top_k * TOKENS_PER_EXCERPT
-if _est_tokens > RAG_CONTEXT_TOKEN_BUDGET:
-    st.sidebar.caption(f"⚠️ ≈{_est_tokens:,} tokens needed; excerpts will be shortened to fit the {RAG_CONTEXT_TOKEN_BUDGET:,}-token budget.")
+ctx_budget = int(st.session_state.ctx_budget)
+excerpt_cap = excerpt_cap_for_budget(ctx_budget)
+_est_tokens = top_k * tokens_per_excerpt(excerpt_cap)
+if _est_tokens > ctx_budget:
+    st.sidebar.markdown(f'<div class="k-hint">⚠️ ≈{_est_tokens:,} tokens needed; excerpts will be shortened to fit the '
+                        f'{ctx_budget:,}-token allowance (max Top K: {TOP_K_MAX}).</div>', unsafe_allow_html=True)
 else:
-    st.sidebar.caption(f"≈{_est_tokens:,} tokens of context at this setting (budget {RAG_CONTEXT_TOKEN_BUDGET:,}).")
+    st.sidebar.markdown(f'<div class="k-hint">≈{_est_tokens:,} tokens of context (budget: {ctx_budget:,}, '
+                        f'max Top K: {TOP_K_MAX}).</div>', unsafe_allow_html=True)
 
-# ==============================================================================
-# Sidebar: Live LLM Model Switcher
-# ==============================================================================
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 🔄 Switch LLM Model")
 
-# Known pre-converted OpenVINO INT4 LLM models on Hugging Face Hub
-CURATED_OV_MODELS = {
-    "OpenVINO/gemma-4-E4B-it-int4-ov":          "Gemma 4 E4B  •  4B effective  •  ~6.5 GB on disk  (default, needs OpenVINO 2026.4+)",
-    "OpenVINO/Phi-3.5-mini-instruct-int4-ov":  "Phi-3.5 Mini  •  3.8B  •  ~2.2 GB",
-    "OpenVINO/Phi-4-mini-instruct-int4-ov":    "Phi-4 Mini ⭐  •  3.8B  •  ~2.5 GB  (recommended)",
-    "OpenVINO/Qwen3-4B-int4-ov":               "Qwen3 4B  •  4B  •  ~2.8 GB  (coding + reasoning)",
-    "OpenVINO/Llama-3.2-3B-Instruct-int4-ov": "Llama 3.2 3B  •  3B  •  ~2.0 GB  (Meta reliable)",
-    "OpenVINO/gemma-3-4b-it-int4-ov":          "Gemma 3 4B  •  4B  •  ~2.5 GB  (Google reasoning)",
-    "OpenVINO/Qwen2.5-7B-Instruct-int4-ov":    "Qwen2.5 7B Instruct ⭐  •  7B  •  ~4.3 GB  (news summaries, small KV cache = long context)",
-    "OpenVINO/Mistral-7B-Instruct-v0.3-int4-ov": "Mistral 7B v0.3  •  7B  •  ~4.2 GB  (clean, concise writing, 32k ctx)",
-    "OpenVINO/Llama-3.1-8B-Instruct-int4-ov":  "Llama 3.1 8B Instruct  •  8B  •  ~4.8 GB  (128k ctx)",
-    "OpenVINO/Qwen3-8B-int4-ov":               "Qwen3 8B 🔥  •  8B  •  ~5.5 GB  (best quality, needs 6GB+)",
-    # 12-14B class: needs a lot of GPU-accessible memory. If a model does not fit on the GPU the switch is
-    # rolled back and the previous model stays loaded. Repo names are the usual OpenVINO Hub names; if one
-    # fails to download the sidebar shows the error and the current model stays loaded.
-    "OpenVINO/gemma-3-12b-it-int4-ov":         "Gemma 3 12B  •  12B  •  ~7.5 GB  (needs >8 GB GPU memory)",
-    "OpenVINO/Qwen3-14B-int4-ov":              "Qwen3 14B  •  14B  •  ~8.5 GB  (needs >9 GB GPU memory)",
-    "OpenVINO/Qwen2.5-14B-Instruct-int4-ov":   "Qwen2.5 14B Instruct  •  14B  •  ~8.5 GB  (needs >9 GB GPU memory)",
-    "OpenVINO/phi-4-int4-ov":                  "Phi-4 14B  •  14B  •  ~8.5 GB  (needs >9 GB GPU memory, 16k ctx)",
-}
+def _fmt_k(n: int) -> str:
+    return f"{n // 1000}K" if n % 1000 == 0 else f"{n / 1000:.1f}K"
 
-# Pseudo-entry that reveals a text box for any other Hugging Face repo
-CUSTOM_MODEL_KEY = "__custom__"
-CURATED_OV_MODELS[CUSTOM_MODEL_KEY] = "✏️ Custom Hugging Face repo…"
 
-# Fetch live switch state from the inference server
-_current_server_model = DEFAULT_LLM_MODEL
-_switch_state = "idle"
-_switch_error = None
-try:
-    _sw_resp = requests.get(f"{ollama_api.rstrip('/')}/api/switch-model/status", timeout=3)
-    if _sw_resp.status_code == 200:
-        _sw_json = _sw_resp.json()
-        _current_server_model = _sw_json.get("current_model", DEFAULT_LLM_MODEL)
-        _switch_state = _sw_json.get("switch_status", {}).get("state", "idle")
-        _switch_error = _sw_json.get("switch_status", {}).get("error")
-except Exception:
-    pass
+def _set_budget(v: int):
+    st.session_state.ctx_budget = v
+    st.session_state._ctx_budget = v
 
-_current_label = CURATED_OV_MODELS.get(_current_server_model, _current_server_model.split("/")[-1])
-if _switch_state == "loading":
-    st.sidebar.caption("⏳ Switching model…")
-else:
-    st.sidebar.caption(f"🟢 Running: **{_current_label}**")
 
-_curated_keys = list(CURATED_OV_MODELS.keys())
-_default_idx = _curated_keys.index(_current_server_model) if _current_server_model in _curated_keys else 0
-switch_target = st.sidebar.selectbox(
-    "Target Model",
-    _curated_keys,
-    index=_default_idx,
-    format_func=lambda x: CURATED_OV_MODELS[x],
-    help="Select an OpenVINO INT4 model to load. First switch downloads the model (~2–9 GB; make sure you have free disk and RAM). The server returns 503 during the switch — inference resumes automatically when ready.",
-    key="model_switch_target"
+st.sidebar.markdown(f'<div class="k-row"><span class="k-row-label">Excerpt Token Allowance</span>'
+                    f'<span class="k-badge">{_fmt_k(ctx_budget)} ({ctx_budget:,} tok)</span></div>', unsafe_allow_html=True)
+st.sidebar.slider(
+    "Excerpt Token Allowance",
+    min_value=2000,
+    max_value=RAG_CONTEXT_TOKEN_MAX,
+    step=1000,
+    key="ctx_budget",
+    on_change=_keep, args=("ctx_budget",),
+    label_visibility="collapsed",
+    help=("How many tokens of retrieved article text are sent to the model with each question. More = longer excerpts "
+          "and more articles fit, but a slower first word and more GPU memory (the KV cache grows with the prompt). "
+          f"Default {RAG_CONTEXT_TOKEN_BUDGET:,} (RAG_CONTEXT_TOKEN_BUDGET), maximum {RAG_CONTEXT_TOKEN_MAX:,} "
+          "(RAG_CONTEXT_TOKEN_MAX in .env)."),
 )
-if switch_target == CUSTOM_MODEL_KEY:
-    switch_target = st.sidebar.text_input(
-        "Hugging Face repo",
-        placeholder="OpenVINO/<model>-int4-ov",
-        help="Any OpenVINO-converted repo, e.g. one ending in -int4-ov.",
-        key="model_switch_custom",
-    ).strip()
+with st.sidebar.container(key="ctx_presets"):
+    _pcols = st.columns(len(CONTEXT_PRESETS))
+    for _pc, _pv in zip(_pcols, CONTEXT_PRESETS):
+        _pc.button(_fmt_k(_pv), key=f"ctx_{_pv}", use_container_width=True, on_click=_set_budget, args=(_pv,),
+                   type="primary" if ctx_budget == _pv else "secondary")
 
-# Fetch live EMBED switch state from inference server
-_current_embed_model = "BAAI/bge-base-en-v1.5"
-_embed_switch_state = "idle"
-_embed_switch_error = None
-try:
-    _em_resp = requests.get(f"{ollama_api.rstrip('/')}/api/switch-embed-model/status", timeout=3)
-    if _em_resp.status_code == 200:
-        _em_json = _em_resp.json()
-        _current_embed_model = _em_json.get("current_model", "BAAI/bge-base-en-v1.5")
-        _embed_switch_state = _em_json.get("switch_status", {}).get("state", "idle")
-        _embed_switch_error = _em_json.get("switch_status", {}).get("error")
-except Exception:
-    pass
-
-_embed_current_label = _current_embed_model.split("/")[-1]
-if _embed_switch_state == "loading":
-    st.sidebar.caption("⏳ Switching embedding model…")
+if ctx_budget <= 4000:
+    _budget_note = "Light budget: fastest answers, short excerpts."
+elif ctx_budget <= 8000:
+    _budget_note = f"Standard budget (~{int(ctx_budget * CHARS_PER_TOKEN / 1000)}KB context)."
+elif ctx_budget <= 16000:
+    _budget_note = f"Large budget (~{int(ctx_budget * CHARS_PER_TOKEN / 1000)}KB): slower first word, more GPU memory."
 else:
-    st.sidebar.caption(f"🟢 Embed Running: **{_embed_current_label}**")
+    _budget_note = (f"Very large budget (~{int(ctx_budget * CHARS_PER_TOKEN / 1000)}KB): needs a long-context model and "
+                    "plenty of GPU memory. Use 'Reload models' on the Model Switcher page if memory runs low.")
+_active_meta = LLM_BY_REPO.get(_current_server_model)
+if _active_meta and ctx_budget + 2500 > _active_meta.context:
+    _budget_note += f" ⚠️ {_active_meta.name} has a {_active_meta.context // 1000}k context window, so this may not fit."
+st.sidebar.markdown(f'<div class="k-hint" style="margin-top:2px">{_budget_note} Up to {excerpt_cap:,} characters per excerpt.</div>',
+                    unsafe_allow_html=True)
 
-if _switch_state == "loading":
-    st.sidebar.info("⏳ Loading model — server will return 503 until complete.")
-    if st.sidebar.button("↺ Check Status", use_container_width=True, key="btn_check_switch"):
-        st.rerun()
-elif _switch_state == "error":
-    st.sidebar.error(f"❌ Switch failed: {_switch_error}")
-    if st.sidebar.button("🔄 Retry Switch", use_container_width=True, key="btn_switch_model"):
-        try:
-            _r = requests.post(f"{ollama_api.rstrip('/')}/api/switch-model", json={"model": switch_target}, timeout=5)
-            if _r.status_code == 200:
-                time.sleep(0.5)
-                st.rerun()
-            else:
-                st.sidebar.error(f"Server error {_r.status_code}: {_r.text[:120]}")
-        except Exception as _e:
-            st.sidebar.error(f"Connection error: {_e}")
-elif not switch_target:
-    st.sidebar.info("Enter a Hugging Face repo name above.")
-elif switch_target == _current_server_model:
-    st.sidebar.success("✅ Already active")
-else:
-    if st.sidebar.button("🔄 Switch Model", use_container_width=True, key="btn_switch_model"):
-        try:
-            _r = requests.post(f"{ollama_api.rstrip('/')}/api/switch-model", json={"model": switch_target}, timeout=5)
-            if _r.status_code == 200:
-                st.sidebar.success("🚀 Switch initiated!")
-                time.sleep(0.5)
-                st.rerun()
-            elif _r.status_code == 409:
-                st.sidebar.warning("⚠️ A switch is already in progress.")
-            else:
-                st.sidebar.error(f"Server error {_r.status_code}: {_r.text[:120]}")
-        except Exception as _e:
-            st.sidebar.error(f"Connection error: {_e}")
-
-# ==============================================================================
-# Sidebar: Embedding Model Switcher
-# ==============================================================================
-st.sidebar.markdown("---")
-st.sidebar.markdown("### 🔬 Switch Embedding Model")
-
-CURATED_EMBED_MODELS = {
-    "BAAI/bge-base-en-v1.5":  "BGE Base ⭐  •  768 dims  •  ~430 MB  (default, NPU)",
-    "BAAI/bge-small-en-v1.5": "BGE Small  •  384 dims  •  ~90 MB  (faster, lower quality)",
-}
-
-_embed_keys = list(CURATED_EMBED_MODELS.keys())
-_embed_default_idx = next((i for i, k in enumerate(_embed_keys) if k == _current_embed_model), 0)
-embed_switch_target = st.sidebar.selectbox(
-    "Target Embedding Model",
-    _embed_keys,
-    index=_embed_default_idx,
-    format_func=lambda x: CURATED_EMBED_MODELS[x],
-    help="BGE Base produces 768-dim vectors — switching requires re-indexing Qdrant! NPU compiles a static shape on first load.",
-    key="embed_switch_target"
+persona_choice = st.sidebar.selectbox(
+    "Analyst Persona",
+    [
+        "Objective News Analyst",
+        "Executive Intelligence Brief",
+        "Technical Deep Dive",
+        "Analytical Unbiased"
+    ]
 )
 
-if _embed_switch_state == "loading":
-    st.sidebar.info("⏳ Compiling embedding model — this may take 30–90 s.")
-    if st.sidebar.button("↺ Check Embed Status", use_container_width=True, key="btn_check_embed"):
-        st.rerun()
-elif _embed_switch_state == "error":
-    st.sidebar.error(f"❌ Embed switch failed: {_embed_switch_error}")
-    if st.sidebar.button("🔄 Retry Embed Switch", use_container_width=True, key="btn_retry_embed"):
-        try:
-            _er = requests.post(f"{ollama_api.rstrip('/')}/api/switch-embed-model", json={"model": embed_switch_target}, timeout=5)
-            if _er.status_code == 200:
-                time.sleep(0.5)
-                st.rerun()
-        except Exception as _e:
-            st.sidebar.error(f"Connection error: {_e}")
-elif embed_switch_target == _current_embed_model:
-    st.sidebar.success("✅ Already active")
-else:
-    _dims_change = ("bge-small" in _current_embed_model and "bge-base" in embed_switch_target) or \
-                   ("bge-base" in _current_embed_model and "bge-small" in embed_switch_target)
-    if _dims_change:
-        st.sidebar.warning("⚠️ Dimension change detected — Qdrant collection must be re-indexed after switch.")
-    if st.sidebar.button("🔬 Switch Embedding", use_container_width=True, key="btn_switch_embed"):
-        try:
-            _er = requests.post(f"{ollama_api.rstrip('/')}/api/switch-embed-model", json={"model": embed_switch_target}, timeout=5)
-            if _er.status_code == 200:
-                st.sidebar.success("🚀 Embedding switch initiated!")
-                time.sleep(0.5)
-                st.rerun()
-            elif _er.status_code == 409:
-                st.sidebar.warning("⚠️ A switch is already in progress.")
-            else:
-                st.sidebar.error(f"Server error {_er.status_code}: {_er.text[:120]}")
-        except Exception as _e:
-            st.sidebar.error(f"Connection error: {_e}")
-
-st.sidebar.markdown("### 🔍 Search Filters")
+# ==============================================================================
+# Sidebar: Search Filters
+# ==============================================================================
+st.sidebar.markdown("---")
+st.sidebar.markdown(side_title("filter", "Search Filters", "#34d399"), unsafe_allow_html=True)
 timeframe_choice = st.sidebar.selectbox("Timeframe", TIMEFRAME_CHOICES)
 timeframe_label = timeframe_choice
 custom_start_ts = custom_end_ts = None
@@ -705,12 +628,7 @@ feed_options = ["(All Feeds)"]
 group_options = ["(All Groups)"]
 if qdrant_connected and q_client is not None:
     try:
-        # Use Qdrant facets to get distinct feed values
-        feed_facet = q_client.facet(
-            collection_name=selected_collection,
-            key="feed",
-            limit=200
-        )
+        feed_facet = q_client.facet(collection_name=selected_collection, key="feed", limit=200)
         for hit in feed_facet.hits:
             if hit.value and str(hit.value) not in feed_options:
                 feed_options.append(str(hit.value))
@@ -718,11 +636,7 @@ if qdrant_connected and q_client is not None:
     except Exception:
         pass
     try:
-        group_facet = q_client.facet(
-            collection_name=selected_collection,
-            key="group",
-            limit=100
-        )
+        group_facet = q_client.facet(collection_name=selected_collection, key="group", limit=100)
         for hit in group_facet.hits:
             if hit.value and str(hit.value) not in group_options:
                 group_options.append(str(hit.value))
@@ -730,126 +644,81 @@ if qdrant_connected and q_client is not None:
     except Exception:
         pass
 
-feed_filter = st.sidebar.selectbox(
-    "Feed",
-    feed_options,
-    help="Filter search results to a specific RSS feed source."
-)
-group_filter = st.sidebar.selectbox(
-    "Group",
-    group_options,
-    help="Filter search results to a specific FreshRSS group/folder."
-)
-search_keywords = st.sidebar.text_input("Vector Search Keywords", value="", help="If provided, the database will search for these exact keywords instead of embedding your long chat prompt.")
-
-persona_choice = st.sidebar.selectbox(
-    "Analyst Persona",
-    [
-        "Objective News Analyst",
-        "Executive Intelligence Brief",
-        "Technical Deep Dive",
-        "Analytical Unbiased"
-    ]
-)
+feed_filter = st.sidebar.selectbox("Feed Source", feed_options, help="Filter search results to a specific RSS feed source.")
+group_filter = st.sidebar.selectbox("Group / Category", group_options, help="Filter search results to a specific FreshRSS group/folder.")
+search_keywords = st.sidebar.text_input("Vector Search Keywords", value="", placeholder="Optional exact keywords...",
+                                        help="If provided, the database will search for these exact keywords instead of embedding your long chat prompt.")
+st.sidebar.markdown('<div class="k-hint" style="margin-top:-10px">Searches these exact words instead of long prompt.</div>',
+                    unsafe_allow_html=True)
 
 # ------------------------------------------------------------------------------
 # Memory: what is kept, and buttons to clear it
 # ------------------------------------------------------------------------------
 st.sidebar.markdown("---")
-st.sidebar.markdown("### 🧹 Memory")
 _hist = st.session_state.get("messages", [])
-_srv_rss = None
-try:
-    _srv_rss = requests.get(f"{ollama_api.rstrip('/')}/healthz", timeout=3).json().get("process_rss_mb")
-except Exception:
-    pass
-st.sidebar.caption(
-    f"Portal: {process_rss_mb() or '?'} MB · OpenVINO server: {_srv_rss or '?'} MB  \n"
-    f"Chat history in this tab: {len(_hist)} messages, ~{history_size_mb(_hist):.1f} MB of text and excerpts"
-)
-if st.sidebar.button("🗑️ Clear chat history", use_container_width=True,
+if st.sidebar.button("🗑️ Clear Chat History", use_container_width=True,
                      help="Removes this tab's questions, answers and the retrieved excerpts kept with them, "
                           "then gives the freed memory back to the system."):
     st.session_state.messages = []
     release_memory()
     st.rerun()
-if st.sidebar.button("♻️ Reload models (frees GPU / KV-cache memory)", use_container_width=True,
-                     help="Reloads the current LLM and embedding model on the server. Drops the LLM's KV cache, "
-                          "which grows with long RAG prompts. Takes about a minute; chat is unavailable meanwhile."):
-    try:
-        with st.spinner("Reloading models..."):
-            _fr = requests.post(f"{ollama_api.rstrip('/')}/api/free-memory", params={"reload_models": "true"}, timeout=600).json()
-        st.sidebar.success(f"Server memory: {_fr.get('rss_mb_before')} MB → {_fr.get('rss_mb_after')} MB")
-    except Exception as _fe:
-        st.sidebar.error(f"Reload failed: {_fe}")
+st.sidebar.caption(
+    f"Portal: {process_rss_mb() or '?'} MB · OpenVINO server: {_health.get('process_rss_mb') or '?'} MB  \n"
+    f"Chat history in this tab: {len(_hist)} messages, ~{history_size_mb(_hist):.1f} MB of text and excerpts"
+)
 
 # ==============================================================================
-# Header & Live Telemetry Metrics
+# Live Telemetry Cards
 # ==============================================================================
-nav_links()
-header("⚡ K13 AI Intelligence Hub",
-       "Intel OpenVINO Acceleration (GPU: LLM • NPU: Embeddings) &amp; Neural Vector Search grounded on local Ubuntu services")
-
 col1, col2, col3, col4 = st.columns(4)
 
+_embed_short = {"BAAI/bge-base-en-v1.5": "BGE-Base", "BAAI/bge-small-en-v1.5": "BGE-Small"}.get(
+    _current_embed_model, _current_embed_model.split("/")[-1])
+_embed_dims = EMBED_DIMS.get(_current_embed_model)
 with col1:
-    status_class = "status-online" if ollama_connected else "status-offline"
-    card1_label = "Inference Engine (Intel)" if is_openvino else "Inference Engine"
-    status_text = engine_hardware_info if ollama_connected else "Unreachable"
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">{card1_label}</div>
-        <div class="metric-value"><span class="status-dot {status_class}"></span>{status_text}</div>
-    </div>
-    """, unsafe_allow_html=True)
+    if ollama_connected:
+        _sub = f"{_esc(llm_hw)}: LLM • {_esc(embed_hw)}: {_esc(_embed_short)}" + (f" {_embed_dims}d" if _embed_dims else "")
+        st.markdown(status_card("Inference Engine (Intel)", _esc(engine_hardware_info), _sub, "on", "cpu"), unsafe_allow_html=True)
+    else:
+        st.markdown(status_card("Inference Engine (Intel)", "Unreachable", f"No answer from {_esc(ollama_api)}", "off", "cpu"),
+                    unsafe_allow_html=True)
 
 with col2:
-    is_online = qdrant_connected if db_engine.startswith("Qdrant") else chroma_connected
-    status_class = "status-online" if is_online else "status-offline"
-    status_text = f"{doc_count:,} Records" if is_online else "Unreachable"
-    engine_name = f"Qdrant ({selected_collection})" if db_engine.startswith("Qdrant") else f"ChromaDB ({selected_collection})"
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">{engine_name}</div>
-        <div class="metric-value"><span class="status-dot {status_class}"></span>{status_text}</div>
-    </div>
-    """, unsafe_allow_html=True)
+    is_qdrant = db_engine.startswith("Qdrant")
+    is_online = qdrant_connected if is_qdrant else chroma_connected
+    engine_name = f"{'Qdrant' if is_qdrant else 'ChromaDB'} ({selected_collection})"
+    if is_online:
+        st.markdown(status_card(engine_name, "Connected", f"{doc_count:,} records indexed", "on", "database", "#818cf8"),
+                    unsafe_allow_html=True)
+    else:
+        st.markdown(status_card(engine_name, "Disconnected", f"Error: {_esc(qdrant_error or 'unreachable')}", "off", "database", "#818cf8"),
+                    unsafe_allow_html=True)
 
 with col3:
-    display_model_name = CURATED_OV_MODELS.get(_current_server_model, _current_server_model.split("/")[-1])
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">Active Model</div>
-        <div class="metric-value">{display_model_name}</div>
-    </div>
-    """, unsafe_allow_html=True)
+    _sw_note = " (switching…)" if _switch_state == "loading" else ""
+    _pipe = _health.get("llm_pipeline", "LLMPipeline")
+    st.markdown(status_card("Active LLM Model", _esc(model_label(_current_server_model)) + _sw_note,
+                            f"INT4 OpenVINO {_esc(_pipe)}", "", "sparkles", "#c084fc"), unsafe_allow_html=True)
 
 with col4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">Search Strategy</div>
-        <div class="metric-value">Hybrid (Vector + URL)</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown(status_card("Search Strategy", "Hybrid (Vector + URL)", f"{_esc(embed_hw)} Embeddings + Exact Match",
+                            "", "network", "#34d399"), unsafe_allow_html=True)
 
 # Quick Suggestion Chips
-st.markdown("##### 💡 Suggested Research Topics:")
-chip_col1, chip_col2, chip_col3, chip_col4 = st.columns(4)
-
+st.markdown(f'<div style="display:flex;align-items:center;gap:8px;margin:22px 0 8px;font-size:.85rem;color:#cbd5e1">'
+            f'{icon("sparkles", "#a78bfa", 16)}Suggested Research Topics:</div>', unsafe_allow_html=True)
 preset_query = None
-if chip_col1.button("🏛️ Minnesota Politics", use_container_width=True):
-    preset_query = "Provide a briefing on recent Minnesota state politics, legislative developments, and government actions based on the reporting from the Star Tribune, Minnesota Reformer, and Session Daily."
-
-if chip_col2.button("🛡️ Cybersecurity & CVEs", use_container_width=True):
-    preset_query = "What are the latest high-impact cyber attacks, malware, and critical vulnerabilities reported by The Hacker News?"
-
-if chip_col3.button("🚀 SpaceX & Tech", use_container_width=True):
-    preset_query = "Summarize the recent tweets and posts from Elon Musk regarding SpaceX launches and tech updates."
-
-if chip_col4.button("📈 Economy & Oil Markets", use_container_width=True):
-    preset_query = "What are the latest reports and discussions regarding oil prices, shipping in the Strait of Hormuz, and economic indicators?"
+with st.container(key="chips"):
+    chip_col1, chip_col2, chip_col3, chip_col4 = st.columns(4)
+    if chip_col1.button("🏛️ Minnesota Politics", use_container_width=True):
+        preset_query = "Provide a briefing on recent Minnesota state politics, legislative developments, and government actions based on the reporting from the Star Tribune, Minnesota Reformer, and Session Daily."
+    if chip_col2.button("🛡️ Cybersecurity & CVEs", use_container_width=True):
+        preset_query = "What are the latest high-impact cyber attacks, malware, and critical vulnerabilities reported by The Hacker News?"
+    if chip_col3.button("🚀 SpaceX & Tech", use_container_width=True):
+        preset_query = "Summarize the recent tweets and posts from Elon Musk regarding SpaceX launches and tech updates."
+    if chip_col4.button("📈 Economy & Oil Markets", use_container_width=True):
+        preset_query = "What are the latest reports and discussions regarding oil prices, shipping in the Strait of Hormuz, and economic indicators?"
+st.markdown('<hr style="border-color:#1c2638;margin:14px 0 6px">', unsafe_allow_html=True)
 
 # ==============================================================================
 # Chat Interface & Persistent History
@@ -884,8 +753,18 @@ for _i, msg in enumerate(st.session_state.messages):
             _q = msg.get("query") or next((m["content"] for m in reversed(st.session_state.messages[:_i]) if m["role"] == "user"), "")
             html_download_button(_q, msg["content"], msg.get("sources"), msg.get("stats"), key=f"dl_hist_{_i}")
 
+# Welcome panel until the first question
+if not st.session_state.messages and not preset_query:
+    st.markdown(
+        f'<div class="k-welcome"><div class="k-welcome-logo">{icon("zap", CYAN, 28)}</div>'
+        '<h3>Welcome to K13 Intelligence Hub</h3>'
+        '<p>Ask anything grounded on Intel OpenVINO hardware acceleration and Qdrant neural search.</p>'
+        f'<ul><li>• {_esc(llm_hw)}: INT4 LLM Pipeline ({_esc(model_label(_current_server_model))})</li>'
+        f'<li>• {_esc(embed_hw)}: {_esc(_embed_short)} {_embed_dims or ""}-dim Vector Embeddings</li>'
+        '<li>• Grounded citations with direct source links</li></ul></div>', unsafe_allow_html=True)
+
 # Process input
-user_input = st.chat_input("Ask about breaking events, summaries, or specific topics...")
+user_input = st.chat_input("Ask about breaking events, summaries, or specific topics (e.g. gas prices, Minnesota politics)...")
 active_query = preset_query if preset_query else user_input
 
 if active_query:
@@ -1088,12 +967,12 @@ if active_query:
                 "that the database lacks sufficient reporting on the topic. Reference source titles and include their URLs as Markdown links where applicable."
             )
 
-        # Construct the augmented user prompt (context is capped to RAG_CONTEXT_TOKEN_BUDGET, see build_context).
+        # Construct the augmented user prompt (context is capped to the Excerpt Token Allowance, see build_context).
         if retrieved_docs:
-            context_str, _used_k, _used_lim, _trimmed = build_context(retrieved_docs, retrieved_meta)
-            _ctx_stats = context_stats(retrieved_docs, _used_k, _used_lim)
+            context_str, _used_k, _used_lim, _trimmed = build_context(retrieved_docs, retrieved_meta, ctx_budget, excerpt_cap)
+            _ctx_stats = context_stats(retrieved_docs, _used_k, _used_lim, ctx_budget, excerpt_cap)
             if _trimmed:
-                st.caption(f"ℹ️ Context trimmed to fit the ~{RAG_CONTEXT_TOKEN_BUDGET:,}-token budget: "
+                st.caption(f"ℹ️ Context trimmed to fit the ~{ctx_budget:,}-token allowance: "
                            f"{_used_k} of {len(retrieved_docs)} excerpts, up to {_used_lim} characters each.")
             augmented_user_prompt = f"Context:\n{context_str}\n\nQuestion: {active_query}"
         else:

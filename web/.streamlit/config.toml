@@ -5,9 +5,9 @@
 
 [theme]
 base = "dark"
-primaryColor = "#6366f1"
+primaryColor = "#5b45f5"
 backgroundColor = "#030712"
-secondaryBackgroundColor = "#0f172a"
+secondaryBackgroundColor = "#0b1221"
 textColor = "#f3f4f6"
 font = "sans serif"
 

@@ -55,7 +55,7 @@ ALLOWED = frozenset((s.unit, a) for s in SERVICES for a in s.actions)
 
 _PROPS = ("Id", "Description", "LoadState", "ActiveState", "SubState", "UnitFileState", "MainPID",
           "ActiveEnterTimestamp", "InactiveEnterTimestamp", "ExecMainStatus", "Result", "MemoryCurrent",
-          "NRestarts", "LastTriggerUSec", "NextElapseUSecRealtime")
+          "NRestarts", "LastTriggerUSec", "NextElapseUSecRealtime", "ActiveEnterTimestampMonotonic")
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 
@@ -96,6 +96,30 @@ def format_bytes(raw: str) -> str:
             return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
         n /= 1024
     return ""
+
+
+def uptime(status: dict[str, str]) -> str:
+    """How long an active unit has been running, e.g. "3h 12m", from systemd's monotonic start time."""
+    if status.get("ActiveState") != "active":
+        return ""
+    try:
+        started_us = int(status.get("ActiveEnterTimestampMonotonic", "0"))
+    except ValueError:
+        return ""
+    if started_us <= 0:
+        return ""
+    import time
+    secs = int(time.clock_gettime(time.CLOCK_MONOTONIC) - started_us / 1e6)
+    if secs < 0:
+        return ""
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m {s}s" if m else f"{s}s"
 
 
 def unit_logs(unit: str, lines: int = 100, priority: str = "") -> str:
