@@ -632,11 +632,20 @@ persona_choice = st.sidebar.selectbox(
 
 # Budget actually used for this model: prompt + answer (MAX_NEW_TOKENS) must fit the model's context window
 try:
-    MAX_NEW_TOKENS = int(env_value("MAX_NEW_TOKENS", "2048"))
+    MAX_NEW_TOKENS = int(_health.get("max_new_tokens") or env_value("MAX_NEW_TOKENS", "2048"))
 except ValueError:
     MAX_NEW_TOKENS = 2048
 _active_meta = LLM_BY_REPO.get(_current_server_model)
 run_budget = effective_budget(ctx_budget, _active_meta.context if _active_meta else None, MAX_NEW_TOKENS)
+_model_budget = run_budget
+# The OpenVINO server refuses to send more than LLM_MAX_PROMPT_TOKENS to the GPU (a ~32K prompt crashed it on the
+# Lunar Lake iGPU). Stay ~5% under it, because the portal's token count is an estimate and the server's is exact.
+try:
+    SERVER_PROMPT_CAP = int(_health.get("max_prompt_tokens") or env_value("LLM_MAX_PROMPT_TOKENS", "12000"))
+except ValueError:
+    SERVER_PROMPT_CAP = 12000
+if SERVER_PROMPT_CAP > 0:
+    run_budget = min(run_budget, int(SERVER_PROMPT_CAP * 0.95))
 _sys_t = est_tokens(PERSONA_PROMPTS[persona_choice]) + PROMPT_OVERHEAD_TOKENS
 _full_excerpt_t = tokens_per_excerpt(EXCERPT_STORED_MAX)
 _excerpt_room = max(run_budget - _sys_t - 50, 0)  # ~50 tokens for a typical question
@@ -661,7 +670,10 @@ else:
     _budget_note = (f"Very large budget (~{_kb}KB): needs a 128k-context model and plenty of GPU memory. "
                     "Use 'Reload models' on the Model Switcher tab if memory runs low.")
 _budget_note += f" Covers system prompt (~{_sys_t:,} tok) + question + excerpts."
-if run_budget < ctx_budget and _active_meta:
+if run_budget < _model_budget:
+    _budget_note += (f" ⚠️ Capped to {run_budget:,} tokens by the OpenVINO server's GPU limit "
+                     f"(LLM_MAX_PROMPT_TOKENS={SERVER_PROMPT_CAP:,} in .env; larger prompts crashed the server).")
+elif run_budget < ctx_budget and _active_meta:
     _budget_note += (f" ⚠️ Capped to {run_budget:,} tokens: {_active_meta.name} has a {_active_meta.context // 1000}k "
                      f"context window and needs {MAX_NEW_TOKENS:,} for the answer.")
 _budget_hint.markdown(f'<div class="k-hint" style="margin-top:2px">{_budget_note}</div>', unsafe_allow_html=True)
@@ -1068,7 +1080,15 @@ if active_query:
                     full_response = "⚠️ The model produced no answer. Try again or pick a different model."
             message_placeholder.markdown(full_response)
         except Exception as e:
-            full_response = f"⚠️ Generation error from OpenVINO: {e}"
+            _es = str(e)
+            if any(x in _es for x in ("peer closed connection", "incomplete chunked read", "RemoteProtocolError",
+                                      "Connection refused", "Server disconnected")):
+                full_response = (f"⚠️ The OpenVINO server stopped while answering (prompt ≈{_prompt_info.get('total', 0):,} "
+                                 "tokens). It most likely ran out of GPU memory and is restarting, which takes a minute "
+                                 "or two. Lower the Prompt Token Allowance or Top K, or lower LLM_MAX_PROMPT_TOKENS in "
+                                 f".env, then ask again.\n\nDetails: {_es}")
+            else:
+                full_response = f"⚠️ Generation error from OpenVINO: {_es}"
             message_placeholder.error(full_response)
 
         # Save to session history

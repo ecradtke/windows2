@@ -41,6 +41,11 @@ DEFAULT_EMBED_REPO = os.getenv("EMBED_MODEL") or os.getenv("DEFAULT_EMBED_REPO",
 SWITCH_ALLOW_CPU = os.getenv("SWITCH_ALLOW_CPU", "off").strip().lower() in ("on", "1", "true", "yes")
 LLM_THINKING = os.getenv("LLM_THINKING", "off").strip().lower() in ("on", "1", "true", "yes")
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "2048"))
+# Largest prompt (in real tokens, after the chat template) sent to the GPU. Prefill of a very long prompt needs
+# far more GPU memory than generating, and on the Lunar Lake iGPU a ~32K-token prompt crashed the whole server
+# (native crash, systemd restarted it). Longer prompts are shortened in the middle of the longest user message
+# (the RAG context), which keeps the most relevant excerpts and the question. 0 = no cap. Raise slowly.
+LLM_MAX_PROMPT_TOKENS = int(os.getenv("LLM_MAX_PROMPT_TOKENS", "12000"))
 HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or None
 if HF_TOKEN:
     HF_TOKEN = HF_TOKEN.strip() or None
@@ -609,6 +614,50 @@ def _compute_embedding(text: str) -> List[float]:
             return norm_embeddings[0].tolist()
 
 
+def count_tokens(text: str) -> int:
+    if llm_tokenizer is not None:
+        try:
+            return len(llm_tokenizer(text, add_special_tokens=False)["input_ids"])
+        except Exception:
+            pass
+    return int(len(text) / 3.5) + 1
+
+
+def _cut_middle(text: str, keep_chars: int) -> str:
+    marker = "\n\n[... shortened by the OpenVINO server to fit LLM_MAX_PROMPT_TOKENS ...]\n\n"
+    keep = max(keep_chars - len(marker), 200)
+    head = int(keep * 0.75)
+    return text[:head].rstrip() + marker + text[-(keep - head):].lstrip()
+
+
+def fit_chat_prompt(messages: List[Dict[str, str]]):
+    """Chat-format the messages, shortening the longest user message until the prompt is at most
+    LLM_MAX_PROMPT_TOKENS real tokens. Returns (prompt, n_tokens, trimmed)."""
+    prompt = format_chat_prompt(messages)
+    n = count_tokens(prompt)
+    if not LLM_MAX_PROMPT_TOKENS or n <= LLM_MAX_PROMPT_TOKENS:
+        return prompt, n, False
+    msgs = [dict(m) for m in messages]
+    users = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+    if not users:
+        return prompt, n, False
+    idx = max(users, key=lambda i: len(msgs[i].get("content") or ""))
+    original = n
+    for _ in range(6):
+        content = msgs[idx].get("content") or ""
+        over = n - LLM_MAX_PROMPT_TOKENS
+        if over <= 0 or len(content) < 400:
+            break
+        chars_per_tok = len(content) / max(count_tokens(content), 1)
+        # cut what is over, plus 3% headroom so the next count lands under the cap
+        new_len = int(len(content) - (over + LLM_MAX_PROMPT_TOKENS * 0.03) * chars_per_tok)
+        msgs[idx]["content"] = _cut_middle(content, max(new_len, 400))
+        prompt = format_chat_prompt(msgs)
+        n = count_tokens(prompt)
+    logger.warning(f"[prompt-cap] prompt of {original} tokens shortened to {n} (LLM_MAX_PROMPT_TOKENS={LLM_MAX_PROMPT_TOKENS})")
+    return prompt, n, True
+
+
 def format_chat_prompt(messages: List[Dict[str, str]]) -> str:
     """Format chat messages according to model chat template or standard fallback."""
     if llm_tokenizer is not None and getattr(llm_tokenizer, "chat_template", None):
@@ -693,6 +742,8 @@ async def health():
         "embed_fallback_reason": embed_fallback_reason,
         "llm_pipeline": "VLMPipeline" if llm_is_vlm else "LLMPipeline",
         "process_rss_mb": process_rss_mb(),
+        "max_prompt_tokens": LLM_MAX_PROMPT_TOKENS,
+        "max_new_tokens": MAX_NEW_TOKENS,
         "current_model": current_llm_repo,
         "model_switch": model_switch_status,
         "models": list(active_models_metadata.keys())
@@ -959,7 +1010,7 @@ async def ollama_chat(req: OllamaChatRequest):
         raise HTTPException(status_code=503, detail=detail_msg)
 
     msg_dicts = [{"role": m.role, "content": m.content} for m in req.messages]
-    formatted_prompt = format_chat_prompt(msg_dicts)
+    formatted_prompt, n_prompt, prompt_trimmed = fit_chat_prompt(msg_dicts)
 
     if req.stream:
         async def stream_generator():
@@ -990,9 +1041,11 @@ async def ollama_chat(req: OllamaChatRequest):
                     t0 = time.time()
                     result = locked_generate(formatted_prompt, gen_config, streamer)
                     t_end = time.time()
-                    token_queue.put({"__stats__": build_gen_stats(result, formatted_prompt, "".join(out_parts), t0, first_t[0], t_end)})
+                    token_queue.put({"__stats__": {**build_gen_stats(result, formatted_prompt, "".join(out_parts), t0, first_t[0], t_end),
+                                                   "prompt_trimmed": prompt_trimmed, "prompt_tokens_capped": n_prompt}})
                 except Exception as ex:
                     logger.error(f"Inference error during stream: {ex}")
+                    token_queue.put({"__stats__": {"error": f"Inference error: {ex}", "prompt_trimmed": prompt_trimmed}})
                 finally:
                     token_queue.put(None)
 
@@ -1047,7 +1100,7 @@ async def ollama_generate(req: OllamaGenerateRequest):
     if req.system:
         msgs.append({"role": "system", "content": req.system})
     msgs.append({"role": "user", "content": req.prompt})
-    prompt = format_chat_prompt(msgs)
+    prompt, n_prompt, prompt_trimmed = fit_chat_prompt(msgs)
 
     if req.stream:
         async def stream_generator():
@@ -1078,9 +1131,11 @@ async def ollama_generate(req: OllamaGenerateRequest):
                     t0 = time.time()
                     result = locked_generate(prompt, gen_config, streamer)
                     t_end = time.time()
-                    token_queue.put({"__stats__": build_gen_stats(result, prompt, "".join(out_parts), t0, first_t[0], t_end)})
+                    token_queue.put({"__stats__": {**build_gen_stats(result, prompt, "".join(out_parts), t0, first_t[0], t_end),
+                                                   "prompt_trimmed": prompt_trimmed, "prompt_tokens_capped": n_prompt}})
                 except Exception as ex:
                     logger.error(f"Inference error during stream: {ex}")
+                    token_queue.put({"__stats__": {"error": f"Inference error: {ex}", "prompt_trimmed": prompt_trimmed}})
                 finally:
                     token_queue.put(None)
 
