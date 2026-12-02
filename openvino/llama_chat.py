@@ -144,7 +144,28 @@ class LlamaServer:
         self.tail = collections.deque(maxlen=40)
         self.device_log = collections.deque(maxlen=30)   # llama-server's device / offload lines, shown in /healthz
         self.gpu_buffers: Dict[str, float] = {}          # e.g. {"Vulkan0 model": 4455.0, "Vulkan0 KV": 2448.0} (MiB)
+        self._help: Optional[str] = None
+        self.gpu_devices: List[str] = []   # from `llama-server --list-devices`, e.g. ["Vulkan0: Intel(R) Graphics (LNL) ..."]
         atexit.register(self.stop)
+
+    def _probe_binary(self) -> None:
+        """Read the binary's --help (which flags this build has) and --list-devices (which GPUs it can use)."""
+        if self._help is not None:
+            return
+        try:
+            self._help = subprocess.run([LLAMA_SERVER_BIN, "--help"], capture_output=True, text=True, timeout=30).stdout
+        except Exception:
+            self._help = ""
+        try:
+            out = subprocess.run([LLAMA_SERVER_BIN, "--list-devices"], capture_output=True, text=True, timeout=60)
+            self.gpu_devices = [l.strip() for l in (out.stdout + out.stderr).splitlines()
+                                if re.match(r"\s*(Vulkan|SYCL|CUDA|ROCm)\d+:", l)]
+        except Exception:
+            self.gpu_devices = []
+        logger.info(f"[llama] GPUs llama.cpp can use: {self.gpu_devices or 'none'}")
+
+    def has_flag(self, flag: str) -> bool:
+        return bool(self._help) and re.search(rf"(^|[\s,]){re.escape(flag)}([\s,=]|$)", self._help, re.M) is not None
 
     # --- lifecycle -----------------------------------------------------------
     def args(self, model_path: str, ctx: int) -> List[str]:
@@ -154,6 +175,13 @@ class LlamaServer:
              "--jinja", "--no-webui"]
         if not LLAMA_THINKING:
             a += ["--reasoning-budget", "0"]   # Qwen3 & co. answer directly instead of hidden <think> reasoning
+        # Newer builds try to "fit" layers to the *free* device memory. On the Arc iGPU that memory is shared system
+        # RAM and Vulkan's free figure is low (~5 GB of 11 GB), so fitting is wrong here; we offload every layer.
+        if self._help and re.search(r"--fit[ =]\[?on\|off", self._help):
+            a += ["--fit", "off"]
+        # Newer builds hide info lines by default; we need "offloaded N/M layers" and the buffer sizes in the log
+        if self.has_flag("--log-verbosity"):
+            a += ["--log-verbosity", "3"]
         return a + LLAMA_EXTRA_ARGS
 
     def start(self, model_id: str, model_path: str, ctx: int, timeout: float = 900) -> None:
@@ -162,6 +190,7 @@ class LlamaServer:
             raise RuntimeError(f"llama-server not found at {LLAMA_SERVER_BIN}. Run ./scripts/install-llama.sh "
                                "(or set LLAMA_SERVER_BIN in .env).")
         self.stop()
+        self._probe_binary()
         self.device, self.device_name, self.backend, self.offload = "Unknown", None, None, None
         self.tail.clear()
         self.device_log.clear()
@@ -182,7 +211,14 @@ class LlamaServer:
                 if requests.get(f"{BASE_URL}/health", timeout=2).status_code == 200:
                     if self.device == "Unknown":
                         # No "offloaded N/M layers" line: a Vulkan/SYCL model buffer still proves the weights are on the GPU
-                        self.device = "GPU" if any(k.endswith(" model") for k in self.gpu_buffers) else "CPU"
+                        # Otherwise: every layer was requested on the GPU, so it is there if llama.cpp lists a GPU.
+                        on_gpu = any(k.endswith(" model") for k in self.gpu_buffers) or bool(self.gpu_devices)
+                        self.device = "GPU" if on_gpu else "CPU"
+                    if self.gpu_devices and not self.device_name:
+                        m = re.match(r"\s*([A-Za-z]+)\d+:\s*(.+?)(\s+\(\d+ MiB.*)?$", self.gpu_devices[0])
+                        if m:
+                            self.backend = self.backend or m.group(1)
+                            self.device_name = m.group(2)
                     logger.info(f"[llama] Ready: {model_id} on {self.device} ({self.device_name or self.backend or '?'}), "
                                 f"context {ctx:,} tokens, layers on GPU {self.offload or '?'}")
                     return
