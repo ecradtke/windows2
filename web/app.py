@@ -273,6 +273,41 @@ def fit_prompt(system_prompt: str, question: str, docs, metas, budget_tokens: in
     return f"Context:\n{context_str}\n\nQuestion: {q}", info
 
 
+def count_prompt_tokens(api: str, system_prompt: str, user_prompt: str):
+    """Exact token count of the chat-formatted prompt from the OpenVINO server, or None if it can't tell."""
+    try:
+        r = requests.post(f"{api}/api/count_tokens", timeout=20, json={"messages": [
+            {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]})
+        if r.status_code == 200 and r.json().get("exact"):
+            return int(r.json()["tokens"])
+    except Exception:
+        pass
+    return None
+
+
+def fit_prompt_exact(api: str, system_prompt: str, question: str, docs, metas, budget_tokens: int):
+    """fit_prompt(), then checked with the model's real tokenizer: if the real prompt is over the allowance the
+    excerpt budget is scaled down and the prompt rebuilt, so the prompt sent really fits the slider value."""
+    est_budget = budget_tokens
+    prompt, info = fit_prompt(system_prompt, question, docs, metas, est_budget)
+    for _ in range(5):
+        real = count_prompt_tokens(api, system_prompt, prompt)
+        if real is None:
+            return prompt, info
+        info["total"] = real
+        info["exact"] = True
+        if real <= budget_tokens or not docs or info.get("used", 0) <= 1 and not info.get("limit"):
+            break
+        est_budget = max(BUDGET_MIN // 4, int(est_budget * budget_tokens / real * 0.98))
+        prompt, info = fit_prompt(system_prompt, question, docs, metas, est_budget)
+        info["budget"] = budget_tokens
+    else:
+        real = count_prompt_tokens(api, system_prompt, prompt)
+        if real is not None:
+            info["total"], info["exact"] = real, True
+    return prompt, info
+
+
 def render_query_stats(st_stats):
     """Per-question report: generation speed, token usage, retrieval and truncation."""
     if not st_stats:
@@ -1011,8 +1046,8 @@ if active_query:
         system_prompt = SYSTEM_PROMPT
 
         # Fit the whole prompt (system prompt + question + excerpts) into the Prompt Token Allowance.
-        augmented_user_prompt, _prompt_info = fit_prompt(system_prompt, active_query, retrieved_docs, retrieved_meta,
-                                                         run_budget)
+        augmented_user_prompt, _prompt_info = fit_prompt_exact(ollama_api, system_prompt, active_query,
+                                                               retrieved_docs, retrieved_meta, run_budget)
         if retrieved_docs:
             _ctx_stats = context_stats(retrieved_docs, _prompt_info["used"], _prompt_info["limit"],
                                        _prompt_info["excerpt_budget"], EXCERPT_STORED_MAX)
