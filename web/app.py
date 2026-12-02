@@ -131,8 +131,9 @@ TOKENS_PER_EXCERPT = 145    # typical: source header + 300-char excerpt + separa
 EXCERPT_HEADER_TOKENS = 60  # source title + feed + URL + separator
 PROMPT_OVERHEAD_TOKENS = 64  # chat template tokens + the "Context: ... Question:" wrapper
 MIN_CONTEXT_TOKENS = 1000   # room kept for excerpts when a very long question has to be shortened
-# Shortest an excerpt is cut to before the least relevant excerpts are dropped instead. 100-char scraps (a title
-# fragment, a date, half a URL) are mostly noise: 127 of them filled a Phi-4 Mini prompt with ~70% headers and URLs.
+# Excerpts are sent whole, most relevant first, until the budget is full. The first one that does not fit whole is
+# cut to the room left, but only if at least this many characters fit; the rest are left out. (Shrinking every
+# excerpt to fit them all once gave 127 scraps of 100 chars, ~70% titles and URLs, and garbled Phi-4 Mini.)
 MIN_EXCERPT_CHARS = max(100, int(os.getenv("MIN_EXCERPT_CHARS", "600")))
 
 
@@ -202,10 +203,10 @@ def build_context(docs, metas, budget_tokens: int = 8000, max_chars: int = EXCER
                   min_chars: int = MIN_EXCERPT_CHARS):
     """Join the retrieved excerpts into one context string that fits the token budget.
 
-    Order is similarity order, so if there are too many excerpts we first shorten each one
-    (down to `min_chars`, MIN_EXCERPT_CHARS) and only then drop the least relevant ones from the end.
-    Each excerpt starts at `max_chars` characters.
-    Returns (context_text, excerpts_used, chars_per_excerpt, was_trimmed).
+    Excerpts are added whole (up to `max_chars`, the stored length), in similarity order, until the next one no
+    longer fits. That one is cut to the room left if at least `min_chars` characters fit (the very first excerpt is
+    always kept, cut if needed); it and every less relevant excerpt after it are otherwise left out.
+    Returns (context_text, excerpts_used, chars_kept_of_cut_excerpt (0 = none cut), was_trimmed).
     """
     budget_chars = int(budget_tokens * CHARS_PER_TOKEN)
     sep = "\n\n---\n\n"
@@ -214,39 +215,35 @@ def build_context(docs, metas, budget_tokens: int = 8000, max_chars: int = EXCER
         f" (URL: {clean_url(m.get('url', 'N/A'))}): "
         for i, m in enumerate(metas)
     ]
-
-    def render(count, limit):
-        return sep.join(heads[i] + trim_excerpt(docs[i], limit) for i in range(count))
-
-    n = len(docs)
-    floor = min(min_chars, max_chars)
-    limits, lim = [], max_chars
-    while lim > floor:
-        limits.append(lim)
-        lim = int(lim * 0.8)
-    limits.append(floor)
-    for limit in limits:
-        text = render(n, limit)
-        if len(text) <= budget_chars:
-            return text, n, limit, limit < max_chars
-    # still too long at the minimum excerpt size: keep the most relevant ones that fit
-    count = n
-    while count > 1 and len(render(count, floor)) > budget_chars:
-        count -= 1
-    return render(count, floor), count, floor, True
+    parts, used_chars, cut_chars = [], 0, 0
+    for i, doc in enumerate(docs):
+        piece = heads[i] + trim_excerpt(doc, max_chars)
+        extra = len(sep) if parts else 0
+        if used_chars + extra + len(piece) <= budget_chars:
+            parts.append(piece)
+            used_chars += extra + len(piece)
+            continue
+        room = budget_chars - used_chars - extra - len(heads[i])
+        if room >= min_chars or not parts:
+            room = max(room, 100)
+            parts.append(heads[i] + trim_excerpt(doc, room))
+            cut_chars = room
+        break
+    used = len(parts)
+    return sep.join(parts), used, cut_chars, used < len(docs) or cut_chars > 0
 
 
-def context_stats(docs, used, limit, budget_tokens: int = 8000, max_chars: int = EXCERPT_MAX_CHARS):
-    """How many excerpts were cut to fit: by the per-excerpt cap, by the token budget, or dropped."""
+def context_stats(docs, used, cut_chars, budget_tokens: int = 8000, max_chars: int = EXCERPT_MAX_CHARS):
+    """How many excerpts were sent whole, cut to fit the token budget, or left out."""
     used_docs = docs[:used]
     return {
         "retrieved": len(docs),
         "used": used,
         "dropped": len(docs) - used,
         "cut_to_cap": sum(1 for d in used_docs if len(d) > max_chars),
-        "cut_for_budget": sum(1 for d in used_docs if len(d) > limit) if limit < max_chars else 0,
+        "cut_for_budget": 1 if cut_chars else 0,
         "excerpt_cap": max_chars,
-        "excerpt_chars": limit,
+        "excerpt_chars": f"whole (last one cut to {cut_chars:,})" if cut_chars else "whole",
         "budget_tokens": budget_tokens,
     }
 
@@ -254,8 +251,7 @@ def context_stats(docs, used, limit, budget_tokens: int = 8000, max_chars: int =
 def fit_prompt(system_prompt: str, question: str, docs, metas, budget_tokens: int):
     """Build the user prompt so system prompt + question + excerpts fit in `budget_tokens` (estimated tokens).
 
-    Order of trimming: excerpts are shortened (from their full stored length down to MIN_EXCERPT_CHARS), then the least
-    relevant are dropped; only if the question alone leaves less than MIN_CONTEXT_TOKENS for excerpts is the
+    Excerpts are sent whole, most relevant first, until the budget is full (see build_context); only if the question alone leaves less than MIN_CONTEXT_TOKENS for excerpts is the
     question shortened (start and end kept). Returns (user_prompt, info dict).
     """
     sys_t = est_tokens(system_prompt)
@@ -323,8 +319,8 @@ def render_query_stats(st_stats):
                 f"| Excerpts sent to the model | {r.get('used', 0)} |\n"
                 f"| Dropped (over token budget) | {r.get('dropped', 0)} |\n"
                 f"| Cut at {r.get('excerpt_cap', EXCERPT_MAX_CHARS)}-char excerpt cap | {r.get('cut_to_cap', 0)} |\n"
-                f"| Shortened further for budget | {r.get('cut_for_budget', 0)} |\n"
-                f"| Final chars per excerpt | {r.get('excerpt_chars', '?')} |\n"
+                f"| Cut to fit the budget | {r.get('cut_for_budget', 0)} |\n"
+                f"| Excerpt length | {r.get('excerpt_chars', '?')} |\n"
                 f"| Room left for excerpts | ~{r.get('budget_tokens', 0):,} tokens |"
             )
 
@@ -617,8 +613,9 @@ st.sidebar.slider(
     on_change=_keep, args=("ctx_budget",),
     label_visibility="collapsed",
     help=("Total token budget for the whole prompt sent to the model: system prompt (persona) + your question + the "
-          "retrieved excerpts. Excerpts start at their full stored length; if everything does not fit, they are "
-          "shortened, then the least relevant are dropped, and as a last resort a very long question is shortened. "
+          "retrieved excerpts. Excerpts are sent whole, most relevant first, until the allowance is full; the next "
+          "one is cut to the room left and the less relevant ones are left out. As a last resort a very long question "
+          "is shortened. "
           "It is also capped to what the active model's context window can hold. More = slower first word and more "
           f"GPU memory (the KV cache grows with the prompt). Default {RAG_CONTEXT_TOKEN_BUDGET:,} "
           f"(RAG_CONTEXT_TOKEN_BUDGET), maximum {RAG_CONTEXT_TOKEN_MAX:,} (RAG_CONTEXT_TOKEN_MAX in .env)."),
@@ -656,16 +653,10 @@ _full_excerpt_t = tokens_per_excerpt(EXCERPT_STORED_MAX)
 _excerpt_room = max(run_budget - _sys_t - 50, 0)  # ~50 tokens for a typical question
 _need = top_k * _full_excerpt_t
 if _need > _excerpt_room:
-    _fit_chars = int(((_excerpt_room / max(top_k, 1)) - EXCERPT_HEADER_TOKENS) * CHARS_PER_TOKEN)
-    if _fit_chars >= MIN_EXCERPT_CHARS:
-        _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens at full length; excerpts will be shortened to about '
-                            f'{min(_fit_chars, EXCERPT_STORED_MAX):,} chars each to fit (max Top K: {TOP_K_MAX}).</div>',
-                            unsafe_allow_html=True)
-    else:
-        _fit_n = max(1, int(_excerpt_room / tokens_per_excerpt(MIN_EXCERPT_CHARS)))
-        _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens at full length; only about {_fit_n:,} excerpts of '
-                            f'{MIN_EXCERPT_CHARS:,} chars fit, the least relevant are dropped (MIN_EXCERPT_CHARS). '
-                            f'Max Top K: {TOP_K_MAX}.</div>', unsafe_allow_html=True)
+    _fit_n = max(1, int(_excerpt_room / _full_excerpt_t))
+    _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens at full length; about {_fit_n:,} whole excerpts fit '
+                        f'(up to {EXCERPT_STORED_MAX:,} chars each, fewer if they are long), the least relevant are left '
+                        f'out. Max Top K: {TOP_K_MAX}.</div>', unsafe_allow_html=True)
 else:
     _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens of excerpts at full length (up to '
                         f'{EXCERPT_STORED_MAX:,} chars each), max Top K: {TOP_K_MAX}.</div>', unsafe_allow_html=True)
@@ -1044,8 +1035,10 @@ if active_query:
             _ctx_stats = context_stats(retrieved_docs, _prompt_info["used"], _prompt_info["limit"],
                                        _prompt_info["excerpt_budget"], EXCERPT_STORED_MAX)
             if _prompt_info["trimmed"]:
-                st.caption(f"ℹ️ Excerpts trimmed to fit the ~{run_budget:,}-token prompt budget: "
-                           f"{_prompt_info['used']} of {len(retrieved_docs)} excerpts, up to {_prompt_info['limit']:,} characters each.")
+                _cut = _prompt_info["limit"]
+                st.caption(f"ℹ️ The ~{run_budget:,}-token prompt budget fits {_prompt_info['used']} of "
+                           f"{len(retrieved_docs)} excerpts, sent whole in order of relevance"
+                           + (f" (the last one cut to {_cut:,} characters)" if _cut else "") + "; the rest were left out.")
         if _prompt_info["question_trimmed"]:
             st.caption("ℹ️ The question was very long, so its middle was shortened to fit the prompt budget.")
 
