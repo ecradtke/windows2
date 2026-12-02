@@ -131,6 +131,9 @@ TOKENS_PER_EXCERPT = 145    # typical: source header + 300-char excerpt + separa
 EXCERPT_HEADER_TOKENS = 60  # source title + feed + URL + separator
 PROMPT_OVERHEAD_TOKENS = 64  # chat template tokens + the "Context: ... Question:" wrapper
 MIN_CONTEXT_TOKENS = 1000   # room kept for excerpts when a very long question has to be shortened
+# Shortest an excerpt is cut to before the least relevant excerpts are dropped instead. 100-char scraps (a title
+# fragment, a date, half a URL) are mostly noise: 127 of them filled a Phi-4 Mini prompt with ~70% headers and URLs.
+MIN_EXCERPT_CHARS = max(100, int(os.getenv("MIN_EXCERPT_CHARS", "600")))
 
 
 # System prompt per "Analyst Persona"
@@ -195,11 +198,12 @@ def trim_excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
     return trimmed.rstrip() + "…"
 
 
-def build_context(docs, metas, budget_tokens: int = 8000, max_chars: int = EXCERPT_MAX_CHARS):
+def build_context(docs, metas, budget_tokens: int = 8000, max_chars: int = EXCERPT_MAX_CHARS,
+                  min_chars: int = MIN_EXCERPT_CHARS):
     """Join the retrieved excerpts into one context string that fits the token budget.
 
     Order is similarity order, so if there are too many excerpts we first shorten each one
-    (down to ~100 chars) and only then drop the least relevant ones from the end.
+    (down to `min_chars`, MIN_EXCERPT_CHARS) and only then drop the least relevant ones from the end.
     Each excerpt starts at `max_chars` characters.
     Returns (context_text, excerpts_used, chars_per_excerpt, was_trimmed).
     """
@@ -215,20 +219,21 @@ def build_context(docs, metas, budget_tokens: int = 8000, max_chars: int = EXCER
         return sep.join(heads[i] + trim_excerpt(docs[i], limit) for i in range(count))
 
     n = len(docs)
+    floor = min(min_chars, max_chars)
     limits, lim = [], max_chars
-    while lim > 100:
+    while lim > floor:
         limits.append(lim)
         lim = int(lim * 0.8)
-    limits.append(100)
+    limits.append(floor)
     for limit in limits:
         text = render(n, limit)
         if len(text) <= budget_chars:
             return text, n, limit, limit < max_chars
     # still too long at the minimum excerpt size: keep the most relevant ones that fit
     count = n
-    while count > 1 and len(render(count, 100)) > budget_chars:
+    while count > 1 and len(render(count, floor)) > budget_chars:
         count -= 1
-    return render(count, 100), count, 100, True
+    return render(count, floor), count, floor, True
 
 
 def context_stats(docs, used, limit, budget_tokens: int = 8000, max_chars: int = EXCERPT_MAX_CHARS):
@@ -249,7 +254,7 @@ def context_stats(docs, used, limit, budget_tokens: int = 8000, max_chars: int =
 def fit_prompt(system_prompt: str, question: str, docs, metas, budget_tokens: int):
     """Build the user prompt so system prompt + question + excerpts fit in `budget_tokens` (estimated tokens).
 
-    Order of trimming: excerpts are shortened (from their full stored length down to ~100 chars), then the least
+    Order of trimming: excerpts are shortened (from their full stored length down to MIN_EXCERPT_CHARS), then the least
     relevant are dropped; only if the question alone leaves less than MIN_CONTEXT_TOKENS for excerpts is the
     question shortened (start and end kept). Returns (user_prompt, info dict).
     """
@@ -651,10 +656,16 @@ _full_excerpt_t = tokens_per_excerpt(EXCERPT_STORED_MAX)
 _excerpt_room = max(run_budget - _sys_t - 50, 0)  # ~50 tokens for a typical question
 _need = top_k * _full_excerpt_t
 if _need > _excerpt_room:
-    _fit_chars = max(100, int(((_excerpt_room / max(top_k, 1)) - EXCERPT_HEADER_TOKENS) * CHARS_PER_TOKEN))
-    _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens at full length; excerpts will be shortened to about '
-                        f'{min(_fit_chars, EXCERPT_STORED_MAX):,} chars each to fit (max Top K: {TOP_K_MAX}).</div>',
-                        unsafe_allow_html=True)
+    _fit_chars = int(((_excerpt_room / max(top_k, 1)) - EXCERPT_HEADER_TOKENS) * CHARS_PER_TOKEN)
+    if _fit_chars >= MIN_EXCERPT_CHARS:
+        _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens at full length; excerpts will be shortened to about '
+                            f'{min(_fit_chars, EXCERPT_STORED_MAX):,} chars each to fit (max Top K: {TOP_K_MAX}).</div>',
+                            unsafe_allow_html=True)
+    else:
+        _fit_n = max(1, int(_excerpt_room / tokens_per_excerpt(MIN_EXCERPT_CHARS)))
+        _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens at full length; only about {_fit_n:,} excerpts of '
+                            f'{MIN_EXCERPT_CHARS:,} chars fit, the least relevant are dropped (MIN_EXCERPT_CHARS). '
+                            f'Max Top K: {TOP_K_MAX}.</div>', unsafe_allow_html=True)
 else:
     _topk_hint.markdown(f'<div class="k-hint">≈{_need:,} tokens of excerpts at full length (up to '
                         f'{EXCERPT_STORED_MAX:,} chars each), max Top K: {TOP_K_MAX}.</div>', unsafe_allow_html=True)

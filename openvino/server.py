@@ -488,15 +488,21 @@ def locked_generate(prompt, gen_config, streamer=None):
     """Blocking LLM generation on the GPU, serialized by llm_lock.
 
     Without a streamer this returns the generated text (str). With a streamer it returns the
-    pipeline's result object (used for perf_metrics). A VLMPipeline gets the same text-only call:
-    the prompt is already chat-formatted, so the pipeline must not apply the chat template again.
+    pipeline's result object (used for perf_metrics). A VLMPipeline gets the same text-only call.
+
+    The prompt is ALWAYS already chat-formatted (format_chat_prompt / fit_chat_prompt), so the pipeline
+    must not apply the chat template a second time. OpenVINO GenAI's GenerationConfig.apply_chat_template
+    defaults to True, and LLMPipeline (Phi, Qwen, Llama, ...) then wraps the whole formatted prompt as one
+    more user turn: '<|user|><|system|>...<|end|><|user|>...<|end|><|assistant|><|end|><|assistant|>'.
+    The model sees an empty, already-closed answer and nested turns, and small models such as Phi-4 Mini
+    answer with garbage ('0-0-10-0w-...', 'and and and'), worst on long RAG prompts.
     """
+    try:
+        gen_config.apply_chat_template = False
+    except Exception:
+        pass
     with llm_lock:
         if llm_is_vlm:
-            try:
-                gen_config.apply_chat_template = False
-            except Exception:
-                pass
             kwargs = {"generation_config": gen_config}
             if streamer is not None:
                 kwargs["streamer"] = streamer
@@ -758,7 +764,7 @@ def diag():
     gen_config = ov_genai.GenerationConfig()
     gen_config.max_new_tokens = 400
     start = time.time()
-    output = locked_generate("Count from 1 to 40.", gen_config)
+    output = locked_generate(format_chat_prompt([{"role": "user", "content": "Count from 1 to 40."}]), gen_config)
     elapsed = time.time() - start
     return {
         "llm_hardware": active_llm_device,
