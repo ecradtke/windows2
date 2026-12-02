@@ -119,7 +119,7 @@ def main():
     print(f"Found {len(arts)} articles from {a.feed!r}")
 
     t0 = time.time()
-    r = requests.post(f"{ov}/api/chat", json={"model": env.get("DEFAULT_MODEL", ""), "stream": False,
+    r = requests.post(f"{ov}/api/chat", json={"model": env.get("CHAT_MODEL", ""), "stream": False,
         "messages": [{"role": "system", "content": "You are an objective news editor writing a short public brief."},
                      {"role": "user", "content": build_prompt(a.query, arts)}]}, timeout=900)
     r.raise_for_status()

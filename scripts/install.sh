@@ -2,11 +2,12 @@
 # ==============================================================================
 # K13 AI Stack - installer for Ubuntu Desktop (native services, no containers)
 #
-# Usage: ./scripts/install.sh [--units-only] [--upgrade-qdrant] [--skip-qdrant] [--keep-embed-model] [--with-share] [--with-backups] [--with-launcher]
+# Usage: ./scripts/install.sh [--units-only] [--upgrade-qdrant] [--skip-qdrant] [--skip-llama] [--keep-embed-model] [--with-share] [--with-backups] [--with-launcher]
 #   (no flags)        full install: packages, folders, Python envs, Qdrant, systemd units, start services
 #   --units-only      only (re)install the systemd units
 #   --upgrade-qdrant  download the latest Qdrant even if one is installed
 #   --skip-qdrant     do not install Qdrant (you provide your own on port 6333)
+#   --skip-llama      do not build llama.cpp (chat engine); run ./scripts/install-llama.sh yourself
 #   --with-share      also create the dropit folder and share it on the network (Samba; asks for a share password)
 #   --with-backups    also schedule the nightly backups (cron, 04:00 project+Qdrant, 04:15 PostgreSQL)
 #   --keep-embed-model  do not reset EMBED_MODEL in .env to BGE Base (BAAI/bge-base-en-v1.5)
@@ -16,11 +17,11 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
 
-UNITS_ONLY=false; UPGRADE_QDRANT=false; SKIP_QDRANT=false; KEEP_EMBED=false; WITH_SHARE=false; WITH_BACKUPS=false; WITH_LAUNCHER=false
+UNITS_ONLY=false; UPGRADE_QDRANT=false; SKIP_QDRANT=false; SKIP_LLAMA=false; KEEP_EMBED=false; WITH_SHARE=false; WITH_BACKUPS=false; WITH_LAUNCHER=false
 for a in "$@"; do
   case "$a" in
-    --units-only) UNITS_ONLY=true ;; --upgrade-qdrant) UPGRADE_QDRANT=true ;; --skip-qdrant) SKIP_QDRANT=true ;; --keep-embed-model) KEEP_EMBED=true ;; --with-share) WITH_SHARE=true ;; --with-backups) WITH_BACKUPS=true ;; --with-launcher) WITH_LAUNCHER=true ;;
-    -h|--help) sed -n 2,14p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --units-only) UNITS_ONLY=true ;; --upgrade-qdrant) UPGRADE_QDRANT=true ;; --skip-qdrant) SKIP_QDRANT=true ;; --skip-llama) SKIP_LLAMA=true ;; --keep-embed-model) KEEP_EMBED=true ;; --with-share) WITH_SHARE=true ;; --with-backups) WITH_BACKUPS=true ;; --with-launcher) WITH_LAUNCHER=true ;;
+    -h|--help) sed -n 2,15p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "Unknown option: $a" ;;
   esac
 done
@@ -64,7 +65,8 @@ install_units() {
     name="$(basename "$f")"
     sed -e "s#@USER@#${USER_NAME}#g" -e "s#@REPO@#${BASE_DIR}#g" "$f" | sudo tee "/etc/systemd/system/$name" >/dev/null
   done
-  # clean up units/helpers from the earlier llama.cpp-based layout, if they were ever installed
+  # clean up units/helpers from the first llama.cpp layout (separate units), if they were ever installed;
+  # llama-server now runs inside k13-openvino
   for old in k13-llama.service k13-embed.service; do
     if [[ -f "/etc/systemd/system/$old" ]]; then sudo systemctl disable --now "$old" 2>/dev/null || true; sudo rm -f "/etc/systemd/system/$old"; fi
   done
@@ -106,7 +108,7 @@ sudo usermod -aG render,video "$USER_NAME" || true     # NPU/GPU device access f
 
 # ---- 3. Folders ---------------------------------------------------------------------
 log "Creating folders..."
-for d in "$OV_MODELS_DIR" "$STORAGE" "$SNAPSHOTS" "$K13_DATA_DIR" /opt/k13/qdrant "$BASE_DIR/logs"; do
+for d in "$OV_MODELS_DIR" "$K13_DATA_DIR/gguf" "$STORAGE" "$SNAPSHOTS" "$K13_DATA_DIR" /opt/k13/qdrant "$BASE_DIR/logs"; do
   sudo mkdir -p "$d"
 done
 sudo chown -R "$USER_NAME:$USER_NAME" "$K13_DATA_DIR" "$OV_MODELS_DIR" "$STORAGE" "$SNAPSHOTS" /opt/k13 "$BASE_DIR/logs"
@@ -136,7 +138,7 @@ else
 fi
 missing="$("$OV_PY" - <<'PY' 2>/dev/null || true
 import importlib.util
-miss=[m for m in ("openvino","openvino_genai","fastapi","uvicorn","transformers","numpy","torch","huggingface_hub") if importlib.util.find_spec(m) is None]
+miss=[m for m in ("openvino","fastapi","uvicorn","transformers","numpy","torch","huggingface_hub","requests") if importlib.util.find_spec(m) is None]
 print(" ".join(miss))
 PY
 )"
@@ -172,6 +174,14 @@ if $SKIP_QDRANT; then log "Skipping Qdrant install."
 elif $UPGRADE_QDRANT || [[ ! -x /opt/k13/qdrant/qdrant ]]; then install_qdrant
 else ok "Qdrant already installed (use --upgrade-qdrant to update)."; fi
 
+# ---- 5b. llama.cpp (chat engine on the Intel Arc GPU) -----------------------------------
+LLAMA_BIN="$(env_get LLAMA_SERVER_BIN /opt/k13/llama.cpp/build/bin/llama-server)"
+if $SKIP_LLAMA; then log "Skipping the llama.cpp build."
+elif [[ -x "$LLAMA_BIN" ]]; then ok "llama.cpp already built ($LLAMA_BIN). Upgrade with: ./scripts/install-llama.sh"
+else "$BASE_DIR/scripts/install-llama.sh" --no-restart || warn "llama.cpp build failed; chat will not work until ./scripts/install-llama.sh succeeds."
+fi
+grep -qE '^[[:space:]]*CHAT_MODEL=' "$ENV_FILE" || { printf '\n# Chat model for llama.cpp (GGUF, <hf-repo>:<quant>)\nCHAT_MODEL=Qwen/Qwen3-8B-GGUF:Q4_K_M\n' >> "$ENV_FILE"; ok "CHAT_MODEL=Qwen/Qwen3-8B-GGUF:Q4_K_M added to .env"; }
+
 # ---- 6. systemd ----------------------------------------------------------------------------------
 install_units
 sudo systemctl enable k13-qdrant.service k13-openvino.service k13-web.service k13-rss-sync.timer >/dev/null 2>&1
@@ -180,7 +190,7 @@ sudo systemctl restart k13-web.service
 sudo systemctl start k13-rss-sync.timer
 
 # ---- 7. Verify ---------------------------------------------------------------------------------------
-log "Waiting for services (the first OpenVINO start downloads the models and can take 10+ minutes; this check only waits ~2 min)..."
+log "Waiting for services (the first start downloads the embedding model and the ~5 GB chat model and can take 10+ minutes; this check only waits ~2 min)..."
 for i in $(seq 1 30); do
   q=$(curl -fs --max-time 3 "http://127.0.0.1:${QDRANT_PORT}/healthz" >/dev/null 2>&1 && echo up || echo down)
   o=$(curl -fs --max-time 3 "http://127.0.0.1:${OV_PORT}/healthz" >/dev/null 2>&1 && echo up || echo down)

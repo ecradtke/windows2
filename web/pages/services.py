@@ -33,9 +33,9 @@ def port_of(url: str, default: str) -> str:
 
 # Static facts per card (the four main units; the one-shot RSS run is the timer card's "Sync now")
 CARDS = {
-    "openvino": {"title": "OpenVINO Inference Server", "port": port_of(OPENVINO_URL, "11434"), "mem": "GPU VRAM / System RAM",
+    "openvino": {"title": "AI Server (llama.cpp + OpenVINO)", "port": port_of(OPENVINO_URL, "11434"), "mem": "GPU VRAM / System RAM",
                  "hw": "Intel GPU + NPU",
-                 "desc": "FastAPI server hosting openvino_genai LLM on GPU and BGE embeddings on NPU"},
+                 "desc": "FastAPI server: chat via llama.cpp llama-server on the Arc GPU, BGE embeddings via OpenVINO on the NPU"},
     "qdrant": {"title": "Qdrant Vector Database", "port": port_of(QDRANT_URL, "6333"), "mem": "Vector Index", "hw": "Intel CPU",
                "desc": "Native vector database serving the 768-dim cosine index for news collections"},
     "web": {"title": "K13 Web Portal", "port": str(st.get_option("server.port") or 8501), "mem": "Python Runtime", "hw": "Web",
@@ -86,7 +86,7 @@ with head_r:
 
 
 def smoke_test() -> list[str]:
-    """Same checks as `k13ctl.sh test`: one embedding and one short generation on the OpenVINO server."""
+    """Same checks as `k13ctl.sh test`: one embedding and one short generation on the K13 AI server."""
     out = [f"[{datetime.now():%H:%M:%S}] k13ctl test against {OPENVINO_URL}"]
     try:
         t0 = time.perf_counter()

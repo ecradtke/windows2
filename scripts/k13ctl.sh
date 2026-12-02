@@ -3,7 +3,8 @@
 #   k13ctl.sh status
 #   k13ctl.sh {start|stop|restart} {qdrant|openvino|web|rss|all}
 #   k13ctl.sh logs {qdrant|openvino|web|rss}
-#   k13ctl.sh test          embedding + chat smoke tests
+#   k13ctl.sh test          wait for the models, then embedding + chat smoke tests
+#   k13ctl.sh probe         chat answers at several prompt sizes (scripts/chat-probe.sh)
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
 load_k13_env
@@ -26,7 +27,7 @@ case "${1:-status}" in
     echo
     echo "--- health ---"
     printf 'qdrant : '; curl -fs --max-time 3 "http://127.0.0.1:${QDRANT_PORT}/healthz" || echo "not responding"; echo
-    printf 'openvino: '; curl -fs --max-time 20 "http://127.0.0.1:${OV_PORT}/healthz" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["status"], "| LLM:", d.get("llm_hardware"), d.get("current_model"), "| embeddings:", d.get("embed_hardware"))' 2>/dev/null || echo "not responding (still loading models?)"
+    printf 'openvino: '; curl -fs --max-time 20 "http://127.0.0.1:${OV_PORT}/healthz" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["status"], "| chat:", d.get("llm_pipeline"), "on", d.get("llm_hardware"), d.get("current_model"), "ctx", d.get("llm_max_context"), "| embeddings: OpenVINO on", d.get("embed_hardware")); sw=d.get("model_switch") or {}; print("          chat model", sw.get("state"), sw.get("error") or "")' 2>/dev/null || echo "not responding yet (starting or loading models: ./scripts/k13ctl.sh logs openvino)"
     ;;
   start|stop|restart)
     act="$1"; target="${2:-}"; [[ -n "$target" ]] || die "usage: $0 $act {qdrant|openvino|web|rss|all}"
@@ -40,12 +41,11 @@ case "${1:-status}" in
     if [[ -t 1 ]]; then journalctl -fu "$u" -n 100; else journalctl -u "$u" -n "${3:-200}" --no-pager; fi
     ;;
   test)
-    log "Embedding test..."
-    curl -fs "http://127.0.0.1:${OV_PORT}/api/embeddings" -d '{"prompt":"High-NA EUV lithography"}' \
-      | python3 -c 'import sys,json; v=json.load(sys.stdin)["embedding"]; print("  vector dimensions:", len(v))' || warn "embedding test failed"
-    log "Chat test..."
-    curl -fs "http://127.0.0.1:${OV_PORT}/api/generate" -d '{"prompt":"Reply with the single word: ready","stream":false}' \
-      | python3 -c 'import sys,json; print("  ", json.load(sys.stdin)["response"].strip()[:200])' || warn "chat test failed"
+    # waits for the models (first start downloads them), then one embedding + one chat answer
+    python3 "$BASE_DIR/openvino/smoke_test.py" --url "http://127.0.0.1:${OV_PORT}" "${@:2}"
     ;;
-  *) sed -n 2,8p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  probe)
+    shift; exec "$BASE_DIR/scripts/chat-probe.sh" "$@"
+    ;;
+  *) sed -n 2,9p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

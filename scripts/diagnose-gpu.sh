@@ -41,7 +41,7 @@ if [[ -x "$PY" ]]; then
   cat > "$PYTMP" <<'PYEOF'
 def main():
     import importlib.metadata as md
-    for p in ("openvino", "openvino-genai", "openvino-tokenizers", "optimum-intel", "transformers"):
+    for p in ("openvino", "optimum-intel", "transformers"):
         try: print(f"{p:20s} {md.version(p)}")
         except Exception: print(f"{p:20s} NOT INSTALLED")
     import openvino as ov
@@ -66,14 +66,25 @@ else
   echo "[!] $PY not found (set OPENVINO_PYTHON in .env or run ./scripts/install.sh)"
 fi
 
+hdr "llama.cpp (chat engine)"
+LBIN="$(env_get LLAMA_SERVER_BIN /opt/k13/llama.cpp/build/bin/llama-server)"
+if [[ -x "$LBIN" ]]; then
+  echo "binary: $LBIN   build: $(cat /opt/k13/llama.cpp/K13_BUILD 2>/dev/null || echo '?')"
+  "$LBIN" --list-devices 2>&1 | tail -n 6
+else
+  echo "[!] llama-server not found at $LBIN: run ./scripts/install-llama.sh"
+fi
+command -v vulkaninfo >/dev/null && { echo; echo "vulkaninfo --summary:"; vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverName|apiVersion' | head; } \
+  || echo "(vulkaninfo not installed: sudo apt install vulkan-tools)"
+
 hdr "What the running server reports (/healthz)"
 curl -fs --max-time 20 "http://127.0.0.1:${OV_PORT}/healthz" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-for k in ("status", "current_model", "llm_pipeline", "llm_hardware", "embed_hardware", "available_devices", "llm_fallback_reason", "embed_fallback_reason", "llm_error", "embed_error"):
+for k in ("status", "current_model", "llm_pipeline", "llm_device_name", "llm_gpu_layers", "llm_max_context", "llm_hardware", "embed_hardware", "available_devices", "llm_fallback_reason", "embed_fallback_reason", "llm_error", "embed_error"):
     print(f"{k:22s} {d.get(k)}")' 2>/dev/null || echo "server not responding (still loading?)"
 
 hdr "Recent k13-openvino log lines about devices"
 journalctl -u k13-openvino.service -b --no-pager 2>/dev/null \
-  | grep -iE 'available devices|compil|failed|fallback|error|VLMPipeline|LLMPipeline' | tail -25 \
+  | grep -iE 'available devices|compil|failed|fallback|error|offloaded|using device|\[llama\] Ready' | tail -25 \
   || echo "  run: journalctl -u k13-openvino -b | tail -100"
