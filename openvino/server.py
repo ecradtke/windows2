@@ -1074,6 +1074,9 @@ async def ollama_chat(req: OllamaChatRequest):
                     t0 = time.time()
                     result = locked_generate(formatted_prompt, gen_config, streamer)
                     t_end = time.time()
+                    _out = "".join(out_parts)
+                    logger.info(f"[answer] {current_llm_repo}: prompt {n_prompt:,} tokens, answer limit {n_new:,}, "
+                                f"{len(_out):,} chars in {t_end - t0:.1f}s: {_out[:120]!r}")
                     token_queue.put({"__stats__": {**build_gen_stats(result, formatted_prompt, "".join(out_parts), t0, first_t[0], t_end),
                                                    "prompt_trimmed": prompt_trimmed, "prompt_tokens_capped": n_prompt}})
                 except Exception as ex:
@@ -1165,6 +1168,9 @@ async def ollama_generate(req: OllamaGenerateRequest):
                     t0 = time.time()
                     result = locked_generate(prompt, gen_config, streamer)
                     t_end = time.time()
+                    _out = "".join(out_parts)
+                    logger.info(f"[answer] {current_llm_repo}: prompt {n_prompt:,} tokens, answer limit {n_new:,}, "
+                                f"{len(_out):,} chars in {t_end - t0:.1f}s: {_out[:120]!r}")
                     token_queue.put({"__stats__": {**build_gen_stats(result, prompt, "".join(out_parts), t0, first_t[0], t_end),
                                                    "prompt_trimmed": prompt_trimmed, "prompt_tokens_capped": n_prompt}})
                 except Exception as ex:
