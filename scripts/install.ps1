@@ -93,6 +93,16 @@ if ([version]$ver -lt [version]'3.10' -or [version]$ver -ge [version]'3.14') {
     Write-Warn "OpenVINO publishes wheels for Python 3.10-3.13; $ver may not work. Use -Python to pick another one."
 }
 
+# ---- 2b. Microsoft Visual C++ runtime (PyTorch and OpenVINO need it; without it `import torch` fails with WinError 1114/126)
+$vc = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
+if ($vc -and $vc.Installed -eq 1) { Write-Ok "Visual C++ runtime $($vc.Version) present." }
+elseif (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+    Write-Log 'Installing the Microsoft Visual C++ Redistributable (needed by PyTorch/OpenVINO; may show an admin prompt)...'
+    & winget.exe install --id Microsoft.VCRedist.2015+.x64 -e --silent --accept-package-agreements --accept-source-agreements | Out-Host
+} else {
+    Write-Warn 'Microsoft Visual C++ Redistributable missing: install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then rerun.'
+}
+
 # ---- 3. Folders ---------------------------------------------------------------
 Write-Log 'Creating folders...'
 foreach ($d in $P.Home, $P.Data, $P.OvModels, $P.Gguf, $P.Storage, $P.Snapshots, $P.QdrantDir, (Join-Path $P.Data 'run'), (Join-Path $BaseDir 'logs')) {
