@@ -176,6 +176,14 @@ def longrope_original_ctx(model_dir: str) -> Optional[int]:
     return None
 
 
+# Largest sequence (prompt + answer, real tokens) measured to work on the K13 (Core Ultra 7 256V, shared memory) with
+# ./scripts/llm-probe.sh --sizes. Gemma 4 E4B answered correctly at 12K, 16K and 24.6K tokens; at 32K the process ran
+# out of memory (OOM-killed in the probe, garbage answers in the server). Models not listed use their full window.
+MEASURED_MAX_CONTEXT = {
+    "OpenVINO/gemma-4-E4B-it-int4-ov": 24_576,
+}
+
+
 def ensure_llm_downloaded(target_repo: str):
     """Download an LLM repo from Hugging Face if it is not already on disk (raises on failure)."""
     from huggingface_hub import snapshot_download
@@ -233,11 +241,16 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     if longrope_ctx:
         logger.info(f"[longrope] {target_repo} uses LongRoPE: its long-context mode gives garbage on OpenVINO, "
                     f"so prompt + answer are limited to {longrope_ctx} tokens.")
+    limits = [c for c in (longrope_ctx, MEASURED_MAX_CONTEXT.get(target_repo)) if c]
+    max_ctx = min(limits) if limits else None
+    if max_ctx and max_ctx != longrope_ctx:
+        logger.info(f"[context] {target_repo}: prompt + answer limited to {max_ctx} tokens (largest size that "
+                    "worked on this machine, see MEASURED_MAX_CONTEXT).")
     logger.info(f"Compiling LLM pipeline [{target_repo}] on Intel {target_device} with {kind}...")
     try:
         # No extra plugin properties: KV_CACHE_PRECISION/ENABLE_MMAP/CACHE_DIR overrides broke GPU execution.
         llm_pipeline = PipelineClass(model_path, target_device)
-        llm_max_context = longrope_ctx
+        llm_max_context = max_ctx
         llm_is_vlm = vlm
         llm_fallback_reason = None
         active_llm_device = target_device
@@ -253,7 +266,7 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
             logger.warning("Attempting fallback compilation to Intel CPU (OpenVINO accelerated)...")
             try:
                 llm_pipeline = PipelineClass(model_path, "CPU")
-                llm_max_context = longrope_ctx
+                llm_max_context = max_ctx
                 llm_is_vlm = vlm
                 active_llm_device = "CPU"
                 current_llm_repo = target_repo
@@ -659,12 +672,13 @@ def count_tokens(text: str) -> int:
 
 
 def answer_token_limit(n_prompt: int) -> int:
-    """max_new_tokens for this prompt: MAX_NEW_TOKENS, but never past llm_max_context (Phi's 4096-token switch)."""
+    """max_new_tokens for this prompt: MAX_NEW_TOKENS, but never past llm_max_context (Phi's 4096-token switch,
+    Gemma 4 E4B's measured memory limit)."""
     if llm_max_context:
         if n_prompt >= llm_max_context - 16:
             raise HTTPException(status_code=400, detail=(
                 f"The prompt is {n_prompt:,} tokens, but {current_llm_repo} only works up to {llm_max_context:,} tokens "
-                "(prompt + answer) on OpenVINO. Lower the Prompt Token Allowance or pick another model."))
+                "(prompt + answer) on this machine. Lower the Prompt Token Allowance or pick another model."))
         return max(1, min(MAX_NEW_TOKENS, llm_max_context - n_prompt - 8))
     return MAX_NEW_TOKENS
 

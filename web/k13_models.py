@@ -36,8 +36,10 @@ CATEGORY_LABELS = {
 # Pre-converted OpenVINO INT4 models on the Hugging Face Hub. The 12-14B class needs a lot of GPU-accessible
 # memory: if a model does not fit on the GPU the switch is rolled back and the previous model stays loaded.
 CURATED_LLMS: tuple[LLMModel, ...] = (
-    LLMModel("OpenVINO/gemma-4-E4B-it-int4-ov", "Gemma 4 E4B", "4B effective", 6.5, 128_000, ("general",),
-             "Default model. Strong instruction following and long context for RAG summaries. Needs OpenVINO 2026.4+.",
+    # Gemma 4 E4B: 128k advertised, but on the K13 32K tokens ran out of memory; 24.6K worked (llm-probe --sizes)
+    LLMModel("OpenVINO/gemma-4-E4B-it-int4-ov", "Gemma 4 E4B", "4B effective", 6.5, 24_576, ("general",),
+             "Default model. Strong instruction following; ~24K tokens of context fit this machine's memory. "
+             "Needs OpenVINO 2026.4+.",
              default=True),
     # Phi Mini models advertise 128k, but their long-context (LongRoPE) mode gives garbage on OpenVINO: past 4096
     # tokens the answers are nonsense on GPU and CPU (measured with scripts/llm-probe.sh), so they are 4k here.
