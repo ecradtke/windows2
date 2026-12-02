@@ -1,5 +1,5 @@
-# K13 AI server: OpenVINO embeddings on the NPU (chat runs in llama.cpp's llama-server, built by
-# scripts/install-llama.sh). If pip has no wheels for your Python version, set OPENVINO_PYTHON in .env to the
+# K13 AI server: OpenVINO embeddings on the NPU (chat runs in llama.cpp's llama-server, installed by
+# scripts\install-llama.ps1). If pip has no wheels for your Python version, set OPENVINO_PYTHON in .env to the
 # interpreter where OpenVINO is already installed (it needs these packages too).
 openvino>=2025.3
 optimum-intel[openvino]>=2.2.0
@@ -12,3 +12,4 @@ pydantic
 huggingface-hub
 requests
 torch
+psutil

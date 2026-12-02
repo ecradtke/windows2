@@ -28,7 +28,7 @@ def parse_env(path: Path = ENV_PATH) -> list[tuple[str, str, str]]:
     if not path.exists():
         return rows
     section = "General"
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         line = raw.strip()
         m = re.match(r"^#\s*-{2,}\s*(.+?)\s*-{2,}\s*$", line)
         if m:

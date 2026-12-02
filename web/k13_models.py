@@ -43,7 +43,7 @@ CURATED_LLMS: tuple[LLMModel, ...] = (
              "(thinking off, LLM_THINKING in .env).", default=True, recommended=True, badge="🔥"),
     LLMModel("unsloth/gemma-4-E4B-it-GGUF:Q4_K_M", "Gemma 4 E4B", "4B effective", 5.0, 32_768, ("general",),
              "Strong instruction following and clean summaries. On OpenVINO it ran out of memory at 32K; "
-             "llama.cpp's sliding-window KV cache is much smaller. Check with ./scripts/chat-probe.sh."),
+             "llama.cpp's sliding-window KV cache is much smaller. Check with scripts\\k13ctl probe."),
     LLMModel("unsloth/Phi-4-mini-instruct-GGUF:Q4_K_M", "Phi-4 Mini", "3.8B", 2.5, 32_768, ("general", "coding"),
              "Fast and compact. llama.cpp handles its long-context (LongRoPE) mode, which broke past 4K on OpenVINO."),
     LLMModel("Qwen/Qwen3-4B-GGUF:Q4_K_M", "Qwen3 4B", "4B", 2.5, 32_768, ("reasoning", "coding"),

@@ -21,7 +21,7 @@ def load_env(path=ROOT / ".env"):
     """Read .env as KEY=VALUE text (never sourced). Real environment wins."""
     env = {}
     if path.exists():
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
@@ -129,7 +129,7 @@ def main():
     md, fb = render(body, arts, a.hours, a.topic, True), render(body, arts, a.hours, a.topic, False)
     out = Path(a.out_dir); out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M")
-    (out / f"brief_{stamp}.md").write_text(md); (out / f"brief_{stamp}_facebook.txt").write_text(fb)
+    (out / f"brief_{stamp}.md").write_text(md, encoding="utf-8"); (out / f"brief_{stamp}_facebook.txt").write_text(fb, encoding="utf-8")
     print("\n===== FACEBOOK TEXT =====\n" + fb + f"\n\nSaved to {out}/brief_{stamp}*")
 
     if a.post:

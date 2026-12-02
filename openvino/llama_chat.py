@@ -1,7 +1,7 @@
 """Chat backend: llama.cpp's llama-server, run as a child process of the K13 server.
 
 OpenVINO keeps the Intel NPU for embeddings (server.py); the chat LLM is a GGUF model served by llama-server on the
-Intel Arc iGPU (Vulkan or SYCL build, see scripts/install-llama.sh). The K13 server keeps its Ollama-style API on
+Intel Arc iGPU (Vulkan or SYCL build, see scripts/install-llama.ps1). The K13 server keeps its Ollama-style API on
 port 11434 and forwards chat to llama-server on 127.0.0.1:LLAMA_PORT, so the portal, the RSS sync and the brief
 script talk to one address as before.
 
@@ -10,6 +10,7 @@ Model ids are "<hf-repo>:<quant>" (e.g. "Qwen/Qwen3-8B-GGUF:Q4_K_M"), "<hf-repo>
 from __future__ import annotations
 
 import collections
+import csv
 import json
 import logging
 import os
@@ -26,12 +27,13 @@ import requests
 logger = logging.getLogger("openvino-server.llama")
 
 # ------------------------------------------------------------------------------
-# Settings (from .env via scripts/run-openvino.sh)
+# Settings (from .env via scripts/k13win.py)
 # ------------------------------------------------------------------------------
-LLAMA_SERVER_BIN = os.getenv("LLAMA_SERVER_BIN") or "/opt/k13/llama.cpp/build/bin/llama-server"
+_K13_HOME = os.path.join(os.getenv("LOCALAPPDATA") or os.path.expanduser("~"), "K13")
+LLAMA_SERVER_BIN = os.getenv("LLAMA_SERVER_BIN") or os.path.join(_K13_HOME, "llama.cpp", "llama-server.exe")
 LLAMA_HOST = "127.0.0.1"
 LLAMA_PORT = int(os.getenv("LLAMA_PORT") or "8081")
-LLAMA_MODELS_DIR = os.getenv("LLAMA_MODELS_DIR") or "/var/lib/k13/gguf"
+LLAMA_MODELS_DIR = os.getenv("LLAMA_MODELS_DIR") or os.path.join(_K13_HOME, "data", "gguf")
 # Extra llama-server flags, split on spaces (e.g. "-t 8"). Empty = none.
 LLAMA_EXTRA_ARGS = (os.getenv("LLAMA_EXTRA_ARGS") or "").split()
 LLAMA_THINKING = os.getenv("LLM_THINKING", "off").strip().lower() in ("on", "1", "true", "yes")
@@ -44,7 +46,7 @@ DEFAULT_CHAT_MODEL = "Qwen/Qwen3-8B-GGUF:Q4_K_M"
 # cap the portal fits the Prompt Token Allowance to (reported as llm_max_context in /healthz).
 # llama-server allocates the whole KV cache when it starts, so a size that does not fit in memory fails at load
 # time (the switch is then rolled back) instead of giving garbage half-way through a long answer, as OpenVINO did.
-# The KV cache is stored as q8_0 (half the memory of f16). Check a model with: ./scripts/chat-probe.sh
+# The KV cache is stored as q8_0 (half the memory of f16). Check a model with: scripts\\k13ctl probe
 CHAT_MODELS: Dict[str, int] = {
     "Qwen/Qwen3-8B-GGUF:Q4_K_M": 32_768,
     "Qwen/Qwen3-4B-GGUF:Q4_K_M": 32_768,
@@ -126,25 +128,35 @@ def ensure_gguf(model_id: str) -> str:
 
 
 # ------------------------------------------------------------------------------
-# Memory helpers (all from /proc, no extra packages)
+# Memory helpers (psutil: works on Windows and Linux)
 # ------------------------------------------------------------------------------
-def rss_mb(pid: Optional[int]) -> Optional[float]:
-    """Resident memory of a process in MB (what 'top' shows as RES)."""
+try:
+    import psutil
+except ImportError:  # pragma: no cover - psutil is in openvino/requirements.txt
+    psutil = None
+
+IS_WIN = os.name == "nt"
+LLAMA_EXE_NAMES = ("llama-server", "llama-server.exe")
+
+
+def rss_mb(pid) -> Optional[float]:
+    """Resident memory of a process in MB (Task Manager's "Memory (private working set)" is close to it)."""
+    if not pid or psutil is None:
+        return None
     try:
-        with open(f"/proc/{pid}/status") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return round(int(line.split()[1]) / 1024, 1)
-    except Exception:
-        pass
-    return None
+        return round(psutil.Process(int(pid)).memory_info().rss / 2**20, 1)
+    except (psutil.Error, ValueError):
+        return None
 
 
-def gpu_mb(pid: Optional[int]) -> Optional[float]:
-    """GPU buffer memory a process holds, from the DRM fdinfo the xe/i915 drivers publish (drm-total-* keys).
-    On the Arc iGPU this is shared system RAM that 'top' does not count in RES."""
+def gpu_mb(pid) -> Optional[float]:
+    """GPU buffer memory a process holds. On Linux it comes from the DRM fdinfo the xe/i915 drivers publish; on
+    Windows it is the process's "GPU Process Memory" performance counter (dedicated + shared, what Task Manager
+    shows). On the Arc iGPU this is shared system RAM that RSS does not count."""
     if not pid:
         return None
+    if IS_WIN:
+        return _gpu_mb_windows(int(pid))
     seen, total = set(), 0.0
     units = {"B": 1 / 2**20, "KiB": 1 / 1024, "MiB": 1, "GiB": 1024}
     try:
@@ -166,23 +178,78 @@ def gpu_mb(pid: Optional[int]) -> Optional[float]:
     return round(total, 1) if seen else None
 
 
-def system_memory() -> Dict[str, float]:
-    """MemTotal / MemAvailable / page cache in MB."""
-    out = {}
+_gpu_cache: Dict[int, tuple] = {}
+
+
+def _gpu_mb_windows(pid: int) -> Optional[float]:
+    """Sum of the "GPU Process Memory(pid_<pid>_*)\\Local Usage" + "Shared Usage" counters (cached 10 s: the
+    typeperf call takes about a second)."""
+    hit = _gpu_cache.get(pid)
+    if hit and time.time() - hit[0] < 10:
+        return hit[1]
+    val = None
     try:
-        with open("/proc/meminfo") as f:
-            info = {l.split(":")[0]: int(l.split()[1]) for l in f if ":" in l}
-        out = {"total_mb": info["MemTotal"] // 1024, "available_mb": info["MemAvailable"] // 1024,
-               "page_cache_mb": (info.get("Cached", 0) + info.get("Buffers", 0)) // 1024}
+        out = subprocess.run(
+            ["typeperf", f"\\GPU Process Memory(pid_{pid}_*)\\Local Usage",
+             f"\\GPU Process Memory(pid_{pid}_*)\\Shared Usage", "-sc", "1"],
+            capture_output=True, text=True, timeout=15, creationflags=0x08000000)
+        rows = list(csv.reader(l for l in out.stdout.splitlines() if l.startswith('"')))
+        data = [r for r in rows if r and "PDH-CSV" not in r[0]]
+        if data:
+            nums = []
+            for x in data[-1][1:]:
+                try:
+                    nums.append(float(x))
+                except ValueError:
+                    pass
+            val = round(sum(nums) / 2**20, 1) if nums else None
+    except Exception:
+        val = None
+    _gpu_cache[pid] = (time.time(), val)
+    return val
+
+
+def system_memory() -> Dict[str, float]:
+    """Total / available memory and the file cache in MB."""
+    if psutil is None:
+        return {}
+    try:
+        vm = psutil.virtual_memory()
+        cache = getattr(vm, "cached", 0) + getattr(vm, "buffers", 0)
+        if IS_WIN:
+            cache = _windows_standby_mb() * 2**20
+        return {"total_mb": vm.total // 2**20, "available_mb": vm.available // 2**20, "page_cache_mb": int(cache // 2**20)}
+    except Exception:
+        return {}
+
+
+def _windows_standby_mb() -> float:
+    """Windows' file cache ("Standby" + "Modified" memory in Task Manager), via the performance info API."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PERFINFO(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("CommitTotal", ctypes.c_size_t), ("CommitLimit", ctypes.c_size_t),
+                        ("CommitPeak", ctypes.c_size_t), ("PhysicalTotal", ctypes.c_size_t),
+                        ("PhysicalAvailable", ctypes.c_size_t), ("SystemCache", ctypes.c_size_t),
+                        ("KernelTotal", ctypes.c_size_t), ("KernelPaged", ctypes.c_size_t),
+                        ("KernelNonpaged", ctypes.c_size_t), ("PageSize", ctypes.c_size_t),
+                        ("HandleCount", wintypes.DWORD), ("ProcessCount", wintypes.DWORD),
+                        ("ThreadCount", wintypes.DWORD)]
+        pi = PERFINFO()
+        pi.cb = ctypes.sizeof(pi)
+        if ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
+            return pi.SystemCache * pi.PageSize / 2**20
     except Exception:
         pass
-    return out
+    return 0.0
 
 
 def drop_file_cache(path: Optional[str]) -> None:
-    """Ask the kernel to drop a model file from the page cache. Its weights already live in GPU buffers, so the
-    cached copy is ~5 GB of RAM that only looks free-able; pages still mapped by llama-server are kept."""
-    if not path:
+    """Linux: ask the kernel to drop a model file from the page cache. Its weights already live in GPU buffers, so
+    the cached copy is ~5 GB of RAM that only looks free-able. Windows manages its standby list itself."""
+    if not path or not hasattr(os, "posix_fadvise"):
         return
     try:
         fd = os.open(path, os.O_RDONLY)
@@ -196,21 +263,18 @@ def drop_file_cache(path: Optional[str]) -> None:
 
 def stray_llama_pids(own_pid: Optional[int]) -> List[int]:
     """llama-server processes on our port that are not our current child (left over from a crash or a manual run)."""
+    if psutil is None:
+        return []
     found = []
-    for d in os.listdir("/proc"):
-        if not d.isdigit() or int(d) == own_pid:
-            continue
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
-            with open(f"/proc/{d}/cmdline", "rb") as f:
-                argv = f.read().split(b"\0")
-        except Exception:
+            if p.info["pid"] == own_pid or (p.info["name"] or "").lower() not in LLAMA_EXE_NAMES:
+                continue
+            argv = p.info["cmdline"] or []
+            if "--port" in argv and argv[argv.index("--port") + 1] == str(LLAMA_PORT):
+                found.append(p.info["pid"])
+        except (psutil.Error, IndexError):
             continue
-        if argv and argv[0].endswith(b"llama-server") and b"--port" in argv:
-            try:
-                if argv[argv.index(b"--port") + 1] == str(LLAMA_PORT).encode():
-                    found.append(int(d))
-            except IndexError:
-                pass
     return found
 
 
@@ -218,9 +282,9 @@ def stray_llama_pids(own_pid: Optional[int]) -> List[int]:
 # llama-server process
 # ------------------------------------------------------------------------------
 class LlamaServer:
-    """One llama-server child process serving one GGUF model. It lives in the k13-openvino systemd unit's cgroup,
-    so stopping or restarting the unit always stops it too (no PR_SET_PDEATHSIG: that fires when the *thread* that
-    started the child ends, which here is a short-lived loader thread)."""
+    """One llama-server child process serving one GGUF model. `k13ctl stop/restart openvino` kills the AI server's
+    whole process tree, so it stops too; one left behind by a crash is found by stray_llama_pids() and stopped
+    before the next start."""
 
     def __init__(self):
         self.proc: Optional[subprocess.Popen] = None
@@ -243,11 +307,14 @@ class LlamaServer:
         if self._help is not None:
             return
         try:
-            self._help = subprocess.run([LLAMA_SERVER_BIN, "--help"], capture_output=True, text=True, timeout=30).stdout
+            self._help = subprocess.run([LLAMA_SERVER_BIN, "--help"], capture_output=True, text=True, timeout=30,
+                                        encoding="utf-8", errors="replace",
+                                        creationflags=0x08000000 if IS_WIN else 0).stdout
         except Exception:
             self._help = ""
         try:
-            out = subprocess.run([LLAMA_SERVER_BIN, "--list-devices"], capture_output=True, text=True, timeout=60)
+            out = subprocess.run([LLAMA_SERVER_BIN, "--list-devices"], capture_output=True, text=True, timeout=60,
+                                 encoding="utf-8", errors="replace", creationflags=0x08000000 if IS_WIN else 0)
             self.gpu_devices = [l.strip() for l in (out.stdout + out.stderr).splitlines()
                                 if re.match(r"\s*(Vulkan|SYCL|CUDA|ROCm)\d+:", l)]
         except Exception:
@@ -284,7 +351,7 @@ class LlamaServer:
     def start(self, model_id: str, model_path: str, ctx: int, timeout: float = 900) -> None:
         """Start llama-server and wait until the model is loaded. Raises RuntimeError on failure."""
         if not (os.path.isfile(LLAMA_SERVER_BIN) and os.access(LLAMA_SERVER_BIN, os.X_OK)):
-            raise RuntimeError(f"llama-server not found at {LLAMA_SERVER_BIN}. Run ./scripts/install-llama.sh "
+            raise RuntimeError(f"llama-server not found at {LLAMA_SERVER_BIN}. Run scripts\\install-llama.cmd "
                                "(or set LLAMA_SERVER_BIN in .env).")
         self.stop()
         self._probe_binary()
@@ -302,7 +369,8 @@ class LlamaServer:
         cmd = self.args(model_path, ctx)
         logger.info("[llama] Starting: " + " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-                                     errors="replace")
+                                     encoding="utf-8", errors="replace",
+                                     creationflags=0x08000000 if IS_WIN else 0)   # CREATE_NO_WINDOW
         threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
         self.model_id, self.model_path, self.ctx = model_id, model_path, ctx
         deadline = time.time() + timeout
@@ -370,7 +438,7 @@ class LlamaServer:
         return (lines[-1] if lines else (self.tail[-1] if self.tail else "no output")).strip()[:400]
 
     def _pump(self, proc: subprocess.Popen):
-        """Copy llama-server's output to our log (the journal) and pick out the device it runs on."""
+        """Copy llama-server's output to our log (logs\\openvino.log) and pick out the device it runs on."""
         for line in proc.stdout:
             line = line.rstrip()
             if not line:

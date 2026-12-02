@@ -21,8 +21,8 @@ DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "Qwen/Qwen3-8B-GGUF:Q4_K_M")
 esc = html.escape
 
 page_title("cpu", "Intel Hardware Accelerators: llama.cpp + OpenVINO",
-           "Split by device: chat models run in llama.cpp (llama-server, GGUF) on the Intel Arc GPU (/dev/dri), "
-           "embeddings run in OpenVINO on the Intel NPU (/dev/accel/accel0).")
+           "Split by device: chat models run in llama.cpp (llama-server, GGUF) on the Intel Arc GPU, "
+           "embeddings run in OpenVINO on the Intel NPU (Intel AI Boost).")
 
 server_health.clear()  # this page should always show the live state
 h = server_health(OPENVINO_URL) or {}
@@ -38,7 +38,7 @@ c1, c2, c3 = st.columns(3, gap="medium")
 llm_dev = h.get("llm_hardware", "?")
 with c1:
     if not h:
-        st.markdown(status_card("Intel Arc GPU (/dev/dri)", "Server offline", f"No answer from {esc(OPENVINO_URL)}/healthz",
+        st.markdown(status_card("Intel Arc GPU", "Server offline", f"No answer from {esc(OPENVINO_URL)}/healthz",
                                 "off", "cpu"), unsafe_allow_html=True)
     else:
         on_gpu = h.get("llm_loaded") and str(llm_dev).startswith("GPU")
@@ -49,11 +49,11 @@ with c1:
                f"Engine: {esc(h.get('llm_pipeline', 'llama.cpp'))} · layers on GPU {esc(str(h.get('llm_gpu_layers') or '?'))}")
         if h.get("llm_fallback_reason"):
             sub += f"<br>Fallback: {esc(str(h['llm_fallback_reason'])[:120])}"
-        st.markdown(status_card("Intel Arc GPU (/dev/dri)", value, sub, "on" if on_gpu else "wait", "cpu"), unsafe_allow_html=True)
+        st.markdown(status_card("Intel Arc GPU", value, sub, "on" if on_gpu else "wait", "cpu"), unsafe_allow_html=True)
 with c2:
     embed_dev = h.get("embed_hardware", "?")
     if not h:
-        st.markdown(status_card("Intel NPU (/dev/accel/accel0)", "Server offline", "", "off", "cpu", "#c084fc"),
+        st.markdown(status_card("Intel NPU (AI Boost)", "Server offline", "", "off", "cpu", "#c084fc"),
                     unsafe_allow_html=True)
     else:
         on_npu = h.get("embed_loaded") and str(embed_dev).startswith("NPU")
@@ -61,7 +61,7 @@ with c2:
         dims = EMBED_DIMS.get(current_embed)
         sub = (f"Model: {esc(current_embed.split('/')[-1])}" + (f" ({dims} dims)" if dims else "") +
                "<br>Shape: Static (1, 512)<br>Zero GPU/VRAM Interference")
-        st.markdown(status_card("Intel NPU (/dev/accel/accel0)", value, sub, "on" if on_npu else "wait", "cpu", "#c084fc"),
+        st.markdown(status_card("Intel NPU (AI Boost)", value, sub, "on" if on_npu else "wait", "cpu", "#c084fc"),
                     unsafe_allow_html=True)
 with c3:
     allow_cpu = env_value("SWITCH_ALLOW_CPU", "off").lower() in ("on", "1", "true", "yes")

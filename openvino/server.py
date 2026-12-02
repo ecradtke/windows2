@@ -58,15 +58,8 @@ embed_lock = threading.Lock()
 
 
 def process_rss_mb() -> Optional[float]:
-    """Resident memory of this process in MB (what 'top' shows as RES)."""
-    try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return round(int(line.split()[1]) / 1024, 1)
-    except Exception:
-        pass
-    return None
+    """Resident memory of this process in MB."""
+    return llama_chat.rss_mb(os.getpid())
 
 
 def child_rss_mb(pid: Optional[int]) -> Optional[float]:
@@ -87,14 +80,16 @@ def memory_report() -> Dict[str, Any]:
 
 
 def release_memory():
-    """Run the garbage collector, then hand freed heap pages back to the OS."""
+    """Run the garbage collector, then hand freed heap pages back to the OS (glibc's malloc_trim on Linux; the
+    Windows heap gives large blocks back by itself)."""
     import gc
     gc.collect()
-    try:
-        import ctypes
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
+    if os.name != "nt":
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 llama = LlamaServer()
@@ -326,8 +321,8 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"Error loading embedding model: {e}")
     if active_embed_device != "NPU":
-        logger.warning(f"⚠️  Embeddings running on [{active_embed_device}], not the NPU. Check /dev/accel/accel0 "
-                       f"(group 'render') and the Intel NPU driver. Embed error: {embed_init_error}")
+        logger.warning(f"⚠️  Embeddings running on [{active_embed_device}], not the NPU. Check the Intel NPU "
+                       f"driver (Device Manager > Neural processors; scripts\\diagnose-gpu.cmd). Embed error: {embed_init_error}")
     _set_embed_metadata()
 
     # 2. Chat model in the background: the first start downloads the GGUF, and the API should answer meanwhile

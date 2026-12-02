@@ -112,7 +112,7 @@ top_nav()
 # ==============================================================================
 # Environment Configuration & Defaults
 # ==============================================================================
-# Native services on this server (scripts/run-web.sh exports these URLs)
+# Native services on this PC (scripts/k13win.py exports these URLs when it starts the portal)
 DEFAULT_OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")   # K13 AI server (llama.cpp chat + OpenVINO embeddings)
 DEFAULT_QDRANT_HOST = os.getenv("QDRANT_URL", "http://127.0.0.1:6333")
 DEFAULT_COLLECTION = os.getenv("QDRANT_COLLECTION", "rss_articles")
@@ -412,24 +412,22 @@ def get_ollama_client(host: str):
 
 def process_rss_mb():
     try:
-        with open("/proc/self/status") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return round(int(line.split()[1]) / 1024, 1)
+        import psutil
+        return round(psutil.Process().memory_info().rss / 2**20, 1)
     except Exception:
-        pass
-    return None
+        return None
 
 
 def release_memory():
-    """Garbage-collect and give freed heap pages back to the OS (glibc otherwise keeps them)."""
+    """Garbage-collect and give freed heap pages back to the OS (glibc keeps them on Linux without malloc_trim)."""
     import gc
     gc.collect()
-    try:
-        import ctypes
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
+    if os.name != "nt":
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 def history_size_mb(messages):
@@ -500,7 +498,7 @@ except Exception:
 if is_openvino and llm_hw == "CPU":
     st.sidebar.warning("⚠️ The chat model is running on the CPU: llama-server did not put the model on the GPU "
                        f"(layers on GPU: {_health.get('llm_gpu_layers') or 'none reported'}). "
-                       "Check with: ./scripts/diagnose-gpu.sh")
+                       "Check with: scripts\\diagnose-gpu.cmd")
     if st.sidebar.button("⚡ Force Reload on GPU", use_container_width=True, key="btn_reload_gpu"):
         try:
             requests.post(f"{ollama_api}/api/reload", timeout=15)

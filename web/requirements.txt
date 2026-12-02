@@ -7,3 +7,4 @@ tzdata
 psycopg2-binary
 beautifulsoup4
 markdown
+psutil
