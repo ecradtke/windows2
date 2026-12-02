@@ -112,7 +112,10 @@ Or step by step:
 - **LLM on CPU instead of GPU / NPU embeddings on CPU:** run `./scripts/diagnose-gpu.sh` first: it shows the drivers, groups, what OpenVINO can see and the exact GPU/NPU compile error (`llm_fallback_reason` / `embed_fallback_reason`). Otherwise check `ls -l /dev/dri /dev/accel` (group `render`), that the Intel GPU/NPU drivers are installed, and the compile error in the logs.
 - **"Switch failed ... did not fit on the Intel GPU":** the model is too big for the ~6.8 GB GPU budget; the previous model was restored. Choose a smaller one.
 - **Answer stops with "peer closed connection" and the OpenVINO service restarts:** the prompt was too long for GPU memory.
-  Lower `LLM_MAX_PROMPT_TOKENS` in `.env` (default 12000), then `./scripts/k13ctl.sh restart openvino`.
+  Lower the Prompt Token Allowance slider in the portal and ask again.
+- **Phi-4 Mini / Phi-3.5 Mini answers are garbage (`0-0-10-0w-...`, `and and and`) on long prompts:** check that
+  `curl -s localhost:11434/healthz` shows `"llm_attention_backend": "SDPA"` while a Phi model is loaded, and look for
+  `[longrope]` lines in `./scripts/k13ctl.sh logs openvino`.
 - **Portal says inference server unreachable:** the OpenVINO service may still be loading models; check `k13ctl.sh status`.
 - **RSS sync fails to connect to PostgreSQL:** wrong `PG_HOST`/`PG_PORT` in `.env`, or the NAS firewall. Test: `nc -zv $PG_HOST $PG_PORT`.
 - **`.env` edits ignored:** services read `.env` at start: `./scripts/k13ctl.sh restart all`.

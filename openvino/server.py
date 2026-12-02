@@ -41,11 +41,7 @@ DEFAULT_EMBED_REPO = os.getenv("EMBED_MODEL") or os.getenv("DEFAULT_EMBED_REPO",
 SWITCH_ALLOW_CPU = os.getenv("SWITCH_ALLOW_CPU", "off").strip().lower() in ("on", "1", "true", "yes")
 LLM_THINKING = os.getenv("LLM_THINKING", "off").strip().lower() in ("on", "1", "true", "yes")
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "2048"))
-# Largest prompt (in real tokens, after the chat template) sent to the GPU. Prefill of a very long prompt needs
-# far more GPU memory than generating, and on the Lunar Lake iGPU a ~32K-token prompt crashed the whole server
-# (native crash, systemd restarted it). Longer prompts are shortened in the middle of the longest user message
-# (the RAG context), which keeps the most relevant excerpts and the question. 0 = no cap. Raise slowly.
-LLM_MAX_PROMPT_TOKENS = int(os.getenv("LLM_MAX_PROMPT_TOKENS", "12000"))
+# The prompt size is set only by the portal's Prompt Token Allowance slider; the server sends prompts as they are.
 HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or None
 if HF_TOKEN:
     HF_TOKEN = HF_TOKEN.strip() or None
@@ -82,6 +78,8 @@ def release_memory():
 llm_pipeline = None
 # True when the loaded chat model is a vision-language export (Gemma 3/4 and similar), run via VLMPipeline
 llm_is_vlm = False
+# "SDPA" when the model was loaded with whole-prompt prefill (LongRoPE models such as Phi-4 Mini), else "default"
+llm_attention_backend = "default"
 llm_tokenizer = None
 embed_model = None
 embed_tokenizer = None
@@ -154,6 +152,29 @@ def is_vlm_dir(model_dir: str) -> bool:
     return os.path.exists(os.path.join(model_dir, VLM_IR_FILE)) and not os.path.exists(os.path.join(model_dir, LLM_IR_FILE))
 
 
+def longrope_original_ctx(model_dir: str) -> Optional[int]:
+    """original_max_position_embeddings (e.g. 4096) when the model uses LongRoPE (Phi-3.5 Mini, Phi-4 Mini), else None.
+
+    LongRoPE models switch their rotary position scaling from 'short' to 'long' factors once the sequence is longer
+    than original_max_position_embeddings. The OpenVINO export decides this per inference call from the highest
+    position in that call. OpenVINO GenAI's default LLMPipeline on GPU/CPU prefills the prompt in 256-token chunks
+    (SchedulerConfig.max_num_batched_tokens=256, dynamic_split_fuse=True), so for a prompt over ~4K tokens the
+    first chunks are encoded with short factors and the rest with long factors. The KV cache then mixes two
+    incompatible position encodings and the model writes garbage ('0-0-10-0w-...', 'and and and').
+    """
+    try:
+        with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return None
+    for c in (cfg, cfg.get("text_config") or {}):
+        rs = c.get("rope_scaling") or {}
+        kind = str(rs.get("rope_type") or rs.get("type") or "").lower()
+        if kind in ("longrope", "su"):
+            return int(c.get("original_max_position_embeddings") or 4096)
+    return None
+
+
 def ensure_llm_downloaded(target_repo: str):
     """Download an LLM repo from Hugging Face if it is not already on disk (raises on failure)."""
     from huggingface_hub import snapshot_download
@@ -171,6 +192,7 @@ def ensure_llm_downloaded(target_repo: str):
 
 def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     global llm_pipeline, llm_tokenizer, active_llm_device, llm_init_error, current_llm_repo, llm_is_vlm, llm_fallback_reason
+    global llm_attention_backend
     import openvino_genai as ov_genai
     from huggingface_hub import snapshot_download
 
@@ -206,10 +228,27 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     vlm = is_vlm_dir(model_local_dir)
     PipelineClass = ov_genai.VLMPipeline if vlm else ov_genai.LLMPipeline
     kind = "VLMPipeline (vision-language export, used for text chat)" if vlm else "LLMPipeline"
+    # LongRoPE models (Phi) must see the whole prompt in one prefill, see longrope_original_ctx().
+    # The stateful SDPA backend does that; the default backend would prefill in 256-token chunks.
+    pipe_kwargs = {}
+    longrope_ctx = None if vlm else longrope_original_ctx(model_local_dir)
+    if longrope_ctx:
+        pipe_kwargs["ATTENTION_BACKEND"] = "SDPA"
+        logger.info(f"[longrope] {target_repo} uses LongRoPE (switches at {longrope_ctx} tokens): "
+                    "loading with ATTENTION_BACKEND=SDPA so long prompts are prefilled in one pass.")
     logger.info(f"Compiling LLM pipeline [{target_repo}] on Intel {target_device} with {kind}...")
     try:
         # No extra plugin properties: KV_CACHE_PRECISION/ENABLE_MMAP/CACHE_DIR overrides broke GPU execution.
-        llm_pipeline = PipelineClass(model_path, target_device)
+        try:
+            llm_pipeline = PipelineClass(model_path, target_device, **pipe_kwargs)
+        except Exception as be:
+            if not pipe_kwargs:
+                raise
+            logger.error(f"[longrope] ATTENTION_BACKEND=SDPA failed ({be}); loading with the default backend. "
+                         "Prompts over ~4K tokens will give garbled answers with this model.")
+            pipe_kwargs = {}
+            llm_pipeline = PipelineClass(model_path, target_device)
+        llm_attention_backend = pipe_kwargs.get("ATTENTION_BACKEND", "default")
         llm_is_vlm = vlm
         llm_fallback_reason = None
         active_llm_device = target_device
@@ -224,7 +263,8 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
         if target_device != "CPU":
             logger.warning("Attempting fallback compilation to Intel CPU (OpenVINO accelerated)...")
             try:
-                llm_pipeline = PipelineClass(model_path, "CPU")
+                llm_pipeline = PipelineClass(model_path, "CPU", **pipe_kwargs)
+                llm_attention_backend = pipe_kwargs.get("ATTENTION_BACKEND", "default")
                 llm_is_vlm = vlm
                 active_llm_device = "CPU"
                 current_llm_repo = target_repo
@@ -490,7 +530,7 @@ def locked_generate(prompt, gen_config, streamer=None):
     Without a streamer this returns the generated text (str). With a streamer it returns the
     pipeline's result object (used for perf_metrics). A VLMPipeline gets the same text-only call.
 
-    The prompt is ALWAYS already chat-formatted (format_chat_prompt / fit_chat_prompt), so the pipeline
+    The prompt is ALWAYS already chat-formatted (format_chat_prompt), so the pipeline
     must not apply the chat template a second time. OpenVINO GenAI's GenerationConfig.apply_chat_template
     defaults to True, and LLMPipeline (Phi, Qwen, Llama, ...) then wraps the whole formatted prompt as one
     more user turn: '<|user|><|system|>...<|end|><|user|>...<|end|><|assistant|><|end|><|assistant|>'.
@@ -629,39 +669,11 @@ def count_tokens(text: str) -> int:
     return int(len(text) / 3.5) + 1
 
 
-def _cut_middle(text: str, keep_chars: int) -> str:
-    marker = "\n\n[... shortened by the OpenVINO server to fit LLM_MAX_PROMPT_TOKENS ...]\n\n"
-    keep = max(keep_chars - len(marker), 200)
-    head = int(keep * 0.75)
-    return text[:head].rstrip() + marker + text[-(keep - head):].lstrip()
-
-
 def fit_chat_prompt(messages: List[Dict[str, str]]):
-    """Chat-format the messages, shortening the longest user message until the prompt is at most
-    LLM_MAX_PROMPT_TOKENS real tokens. Returns (prompt, n_tokens, trimmed)."""
+    """Chat-format the messages. The prompt is sent as it is: its size is set by the portal's Prompt Token
+    Allowance slider, not by the server. Returns (prompt, n_tokens, trimmed=False)."""
     prompt = format_chat_prompt(messages)
-    n = count_tokens(prompt)
-    if not LLM_MAX_PROMPT_TOKENS or n <= LLM_MAX_PROMPT_TOKENS:
-        return prompt, n, False
-    msgs = [dict(m) for m in messages]
-    users = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
-    if not users:
-        return prompt, n, False
-    idx = max(users, key=lambda i: len(msgs[i].get("content") or ""))
-    original = n
-    for _ in range(6):
-        content = msgs[idx].get("content") or ""
-        over = n - LLM_MAX_PROMPT_TOKENS
-        if over <= 0 or len(content) < 400:
-            break
-        chars_per_tok = len(content) / max(count_tokens(content), 1)
-        # cut what is over, plus 3% headroom so the next count lands under the cap
-        new_len = int(len(content) - (over + LLM_MAX_PROMPT_TOKENS * 0.03) * chars_per_tok)
-        msgs[idx]["content"] = _cut_middle(content, max(new_len, 400))
-        prompt = format_chat_prompt(msgs)
-        n = count_tokens(prompt)
-    logger.warning(f"[prompt-cap] prompt of {original} tokens shortened to {n} (LLM_MAX_PROMPT_TOKENS={LLM_MAX_PROMPT_TOKENS})")
-    return prompt, n, True
+    return prompt, count_tokens(prompt), False
 
 
 def format_chat_prompt(messages: List[Dict[str, str]]) -> str:
@@ -748,7 +760,7 @@ async def health():
         "embed_fallback_reason": embed_fallback_reason,
         "llm_pipeline": "VLMPipeline" if llm_is_vlm else "LLMPipeline",
         "process_rss_mb": process_rss_mb(),
-        "max_prompt_tokens": LLM_MAX_PROMPT_TOKENS,
+        "llm_attention_backend": llm_attention_backend,
         "max_new_tokens": MAX_NEW_TOKENS,
         "current_model": current_llm_repo,
         "model_switch": model_switch_status,
