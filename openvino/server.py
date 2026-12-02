@@ -652,6 +652,8 @@ async def health():
         "llm_backend": llama.backend,
         "llm_device_name": llama.device_name,
         "llm_gpu_layers": llama.offload,
+        "llm_gpu_buffers_mib": llama.gpu_buffers,
+        "llm_device_log": list(llama.device_log),
         "process_rss_mb": process_rss_mb(),
         "llama_rss_mb": child_rss_mb(llama.proc.pid) if chat_ok else None,
         "llm_max_context": llm_max_context(),
