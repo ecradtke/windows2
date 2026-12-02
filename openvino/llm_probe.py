@@ -29,15 +29,18 @@ SETTINGS = [
 tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
 colors = ["red", "blue", "green", "yellow", "purple", "orange", "black", "white"]
 facts = " ".join(f"Item {i} is painted {colors[(i * 5) % 8]} and was built in {1900 + i}." for i in range(1, 451))
+facts_mid = " ".join(f"Item {i} is painted {colors[(i * 5) % 8]} and was built in {1900 + i}." for i in range(1, 231))
+ASK = "\n\nUsing only the list above: what color is item 7, and in which year was it built?"
 QUESTIONS = {
     "short": "What is the capital of France? Answer in one sentence.",
-    "long": f"{facts}\n\nUsing only the list above: what color is item 7, and in which year was it built?",
+    "mid": facts_mid + ASK,   # ~3.3K tokens: under the 4096-token LongRoPE switch of Phi models
+    "long": facts + ASK,      # ~6.3K tokens: over it
 }
 prompts = {k: tok.apply_chat_template([{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True)
            for k, q in QUESTIONS.items()}
 for k, p in prompts.items():
     print(f"{k} prompt: {len(tok(p, add_special_tokens=False)['input_ids'])} tokens")
-print("expected long answer: item 7 is " + colors[35 % 8] + ", built 1907\n")
+print("expected mid/long answer: item 7 is " + colors[35 % 8] + ", built 1907\n")
 
 for name, device, props in SETTINGS:
     if only and name not in only:
