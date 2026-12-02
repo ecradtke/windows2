@@ -8,6 +8,13 @@ unchanged for the portal, the RSS sync and the brief script: Ollama-style /api/c
 import os
 import sys
 import subprocess
+
+# Keep PyTorch out of this process. transformers (used here only for the embedding tokenizer) imports torch whenever
+# it is installed, and on Windows a failed `import torch` can never be retried in the same process ("torch can only
+# be initialized once per process"). A None entry in sys.modules makes `import torch` raise ImportError and
+# importlib.util.find_spec("torch") return None, so transformers treats torch as not installed (USE_TORCH=0 no
+# longer works in transformers 5). The model export, the one step that needs torch, runs in a child process.
+sys.modules["torch"] = None
 import asyncio
 import time
 import json
@@ -323,7 +330,7 @@ def _watchdog():
             continue
         try:
             if llama.proc is p and p.poll() is not None:
-                why = f"llama-server stopped unexpectedly (exit code {p.returncode}): {llama.last_error()}"
+                why = f"llama-server stopped unexpectedly (exit code {llama_chat.explain_exit(p.returncode)}): {llama.last_error()}"
                 logger.error(f"[watchdog] {why}. Restarting {current_llm_repo}...")
                 model_switch_status.update(state="loading", model=current_llm_repo, error=None)
                 try:

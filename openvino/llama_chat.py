@@ -41,6 +41,24 @@ HF_TOKEN = (os.getenv("HF_TOKEN") or "").strip() or None
 BASE_URL = f"http://{LLAMA_HOST}:{LLAMA_PORT}"
 
 DEFAULT_CHAT_MODEL = "Qwen/Qwen3-8B-GGUF:Q4_K_M"
+# llama-server's own log file (logs/llama-server.log in the project); blank LLAMA_LOG_FILE in the environment = off
+LLAMA_LOG_FILE = os.getenv("LLAMA_LOG_FILE", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                          "logs", "llama-server.log"))
+
+# Windows exit codes that mean "crashed", not "exited with an error"
+CRASH_CODES = {3221225477: "0xC0000005 access violation", 3221225501: "0xC000001D illegal instruction",
+               3221226505: "0xC0000409 stack buffer overrun / abort", 3221225781: "0xC0000135 a DLL is missing",
+               3221225785: "0xC0000139 a DLL entry point is missing"}
+
+
+def explain_exit(code: Optional[int]) -> str:
+    """'3221225477' -> '3221225477 = 0xC0000005 access violation (llama-server crashed)'."""
+    if code is None:
+        return "?"
+    c = code & 0xFFFFFFFF
+    if c in CRASH_CODES:
+        return f"{code} = {CRASH_CODES[c]} (llama-server crashed)"
+    return str(code)
 
 # Context window llama-server is started with for each model (prompt + answer, in tokens). This is the per-model
 # cap the portal fits the Prompt Token Allowance to (reported as llm_max_context in /healthz).
@@ -346,6 +364,9 @@ class LlamaServer:
         # Newer builds hide info lines by default; we need "offloaded N/M layers" and the buffer sizes in the log
         if self.has_flag("--log-verbosity"):
             a += ["--log-verbosity", "3"]
+        # A copy of llama-server's own log in a file: piped output can be lost when the process crashes
+        if LLAMA_LOG_FILE and self.has_flag("--log-file"):
+            a += ["--log-file", LLAMA_LOG_FILE]
         return a + LLAMA_EXTRA_ARGS
 
     def start(self, model_id: str, model_path: str, ctx: int, timeout: float = 900) -> None:
@@ -366,6 +387,8 @@ class LlamaServer:
             except Exception:
                 pass
         time.sleep(0.5)
+        if LLAMA_LOG_FILE:
+            os.makedirs(os.path.dirname(LLAMA_LOG_FILE), exist_ok=True)
         cmd = self.args(model_path, ctx)
         logger.info("[llama] Starting: " + " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -377,7 +400,7 @@ class LlamaServer:
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 time.sleep(0.3)  # let the reader thread catch the last lines
-                raise RuntimeError(f"llama-server exited (code {self.proc.returncode}) while loading "
+                raise RuntimeError(f"llama-server exited (code {explain_exit(self.proc.returncode)}) while loading "
                                    f"{os.path.basename(model_path)}: {self.last_error()}")
             try:
                 if requests.get(f"{BASE_URL}/health", timeout=2).status_code == 200:
@@ -434,8 +457,18 @@ class LlamaServer:
             return False
 
     def last_error(self) -> str:
-        lines = [l for l in self.tail if re.search(r"error|failed|out of memory|unable|cannot|ErrorOutOf", l, re.I)]
-        return (lines[-1] if lines else (self.tail[-1] if self.tail else "no output")).strip()[:400]
+        tail = list(self.tail)
+        if not tail and LLAMA_LOG_FILE and os.path.exists(LLAMA_LOG_FILE):   # piped output lost in a crash
+            try:
+                with open(LLAMA_LOG_FILE, encoding="utf-8", errors="replace") as f:
+                    tail = [l.rstrip() for l in f.readlines()[-40:] if l.strip()]
+            except OSError:
+                pass
+        lines = [l for l in tail if re.search(r"error|failed|out of memory|unable|cannot|ErrorOutOf", l, re.I)]
+        if lines or tail:
+            return (lines[-1] if lines else tail[-1]).strip()[:400]
+        return ("no output (it crashed before printing anything: run scripts\\diagnose-gpu.cmd to see whether "
+                "llama-server.exe can start and which GPU it finds)")
 
     def _pump(self, proc: subprocess.Popen):
         """Copy llama-server's output to our log (logs\\openvino.log) and pick out the device it runs on."""

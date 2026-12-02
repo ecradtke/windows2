@@ -68,8 +68,15 @@ Hdr 'llama.cpp (chat engine)'
 if (Test-Path $P.LlamaBin) {
     $build = Get-Content -LiteralPath (Join-Path (Split-Path $P.LlamaBin) 'K13_BUILD') -ErrorAction SilentlyContinue
     Write-Host "binary: $($P.LlamaBin)   build: $(if ($build) { $build } else { '?' })"
+    Write-Host 'version:'
+    & $P.LlamaBin --version 2>&1 | Select-Object -Last 3 | ForEach-Object { "    $_" }
+    Write-Host "    (exit code $LASTEXITCODE)"
     Write-Host 'devices llama.cpp sees:'
-    & $P.LlamaBin --list-devices 2>&1 | Select-Object -Last 6 | ForEach-Object { "    $_" }
+    & $P.LlamaBin --list-devices 2>&1 | Select-Object -Last 8 | ForEach-Object { "    $_" }
+    $rc = $LASTEXITCODE
+    Write-Host ("    (exit code {0}{1})" -f $rc, $(if ($rc -eq -1073741819) { ' = 0xC0000005 crash: update the Intel Arc graphics driver, or try scripts\install-llama.cmd -Backend cpu to confirm' } else { '' }))
+    $llog = Join-Path $BaseDir 'logs\llama-server.log'
+    if (Test-Path $llog) { Write-Host "last lines of $($llog):"; Get-Content $llog -Tail 15 | ForEach-Object { "    $_" } }
 } else {
     Write-Host "[!] llama-server not found at $($P.LlamaBin): run scripts\install-llama.cmd"
 }
