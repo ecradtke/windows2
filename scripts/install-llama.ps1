@@ -19,15 +19,16 @@ $P = Get-K13Paths
 
 $pattern = "bin-win-$Backend-x64\.zip$"
 if ($Ref -eq 'latest') {
-    # GitHub's "latest release" of ggml-org/llama.cpp is not always a b#### build with Windows binaries (it can be
-    # another kind of release, such as v1.1.0), so take the newest release that actually has the zip we need.
+    # llama.cpp now publishes its b#### builds (the ones with the Windows zips) as GitHub *pre-releases*, and its
+    # versioned releases (v1.1.0, ...) carry no binaries. GitHub's "latest release" skips pre-releases, so look
+    # through the newest releases, pre-releases included, and take the first that has the zip we need.
     Write-Log "Finding the newest llama.cpp release with a win-$Backend-x64 build..."
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30' -UseBasicParsing `
         -Headers @{ 'User-Agent' = 'k13-installer' }
     $rel = $null; $url = $null
     foreach ($r in $rels) {
-        if ($r.draft -or $r.prerelease) { continue }
+        if ($r.draft) { continue }
         $hit = @($r.assets | ForEach-Object { $_.browser_download_url } | Where-Object { $_ -match $pattern }) | Select-Object -First 1
         if ($hit) { $rel = [pscustomobject]@{ Tag = $r.tag_name }; $url = $hit; break }
     }
