@@ -175,6 +175,9 @@ class LlamaServer:
              "--jinja", "--no-webui"]
         if not LLAMA_THINKING:
             a += ["--reasoning-budget", "0"]   # Qwen3 & co. answer directly instead of hidden <think> reasoning
+        # Pin the GPU explicitly (first GPU from --list-devices, e.g. Vulkan0) so llama.cpp never picks the CPU
+        if self.gpu_devices and self.has_flag("--device"):
+            a += ["--device", self.gpu_devices[0].split(":")[0].strip()]
         # Newer builds try to "fit" layers to the *free* device memory. On the Arc iGPU that memory is shared system
         # RAM and Vulkan's free figure is low (~5 GB of 11 GB), so fitting is wrong here; we offload every layer.
         if self._help and re.search(r"--fit[ =]\[?on\|off", self._help):
