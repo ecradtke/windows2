@@ -6,6 +6,8 @@ unchanged for the portal, the RSS sync and the brief script: Ollama-style /api/c
 /api/embeddings, /api/count_tokens, /api/switch-model, /healthz, plus OpenAI /v1/embeddings.
 """
 import os
+import sys
+import subprocess
 import asyncio
 import time
 import json
@@ -100,6 +102,7 @@ active_embed_device = "Unknown"
 llm_init_error = None
 embed_init_error = None
 embed_fallback_reason = None
+_embed_retry_at = 0.0
 current_llm_repo = DEFAULT_LLM_REPO
 current_embed_repo = DEFAULT_EMBED_REPO
 model_switch_status: Dict[str, Any] = {"state": "idle", "model": DEFAULT_LLM_REPO, "error": None}
@@ -129,6 +132,36 @@ def check_inference_devices():
     except Exception as e:
         logger.error(f"Error checking OpenVINO devices: {e}")
         return "GPU", "NPU"
+
+
+_EXPORT_CODE = (
+    "import sys\n"
+    "from optimum.intel.openvino import OVModelForFeatureExtraction\n"
+    "repo, out = sys.argv[1], sys.argv[2]\n"
+    "m = OVModelForFeatureExtraction.from_pretrained(repo, export=True, device='CPU')\n"
+    "m.save_pretrained(out)\n"
+)
+
+
+def export_embed_ir(repo: str, out_dir: str) -> None:
+    """Export a Hugging Face embedding model to OpenVINO IR in a separate Python process.
+
+    The export needs PyTorch. Done inside the server, a failed `import torch` (on Windows typically a DLL error such
+    as WinError 1114/126) poisons the process: every later attempt only says "torch can only be initialized once per
+    process" and the real error is lost. In a child process the server never loads torch (~300 MB saved), a failure
+    shows its real cause, and a retry starts clean. HF_TOKEN reaches the child through the environment."""
+    os.makedirs(out_dir, exist_ok=True)
+    r = subprocess.run([sys.executable, "-c", _EXPORT_CODE, repo, out_dir], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=3600,
+                       creationflags=0x08000000 if os.name == "nt" else 0)
+    if r.returncode != 0 or not os.path.exists(os.path.join(out_dir, "openvino_model.xml")):
+        lines = [l for l in (r.stderr or r.stdout or "").strip().splitlines() if l.strip()]
+        tail = " | ".join(lines[-3:]) or f"exit code {r.returncode}"
+        hint = ""
+        if os.name == "nt" and any(x in tail for x in ("WinError", "DLL", ".dll", "c10")):
+            hint = (" -> PyTorch could not load its DLLs. Install the Microsoft Visual C++ Redistributable "
+                    "(scripts\\install.cmd does it, or: winget install Microsoft.VCRedist.2015+.x64), then restart.")
+        raise RuntimeError(f"export subprocess failed: {tail}{hint}")
 
 
 def load_embed_model(device: str = "NPU", repo_id: str = None):
@@ -169,14 +202,7 @@ def load_embed_model(device: str = "NPU", repo_id: str = None):
     if not os.path.exists(model_path):
         logger.info(f"Exporting embedding model ({target_repo}) to OpenVINO IR...")
         try:
-            from optimum.intel.openvino import OVModelForFeatureExtraction
-            base_model = OVModelForFeatureExtraction.from_pretrained(
-                target_repo,
-                export=True,
-                device="CPU",
-                token=HF_TOKEN
-            )
-            base_model.save_pretrained(embed_base_dir)
+            export_embed_ir(target_repo, embed_base_dir)
             if embed_tokenizer:
                 embed_tokenizer.save_pretrained(embed_base_dir)
             logger.info(f"[✓] Embedding IR saved to {embed_base_dir}")
@@ -394,7 +420,11 @@ def compute_embedding(text: str) -> List[float]:
 
 def _compute_embedding(text: str) -> List[float]:
     global embed_model, embed_tokenizer, active_embed_device, embed_init_error
-    if not embed_model or not embed_tokenizer:
+    global _embed_retry_at
+    if (not embed_model or not embed_tokenizer) and time.time() >= _embed_retry_at:
+        # Retry at most every 2 minutes: the RSS sync asks for thousands of embeddings, and each failed attempt
+        # can mean a model export.
+        _embed_retry_at = time.time() + 120
         logger.warning("Embedding model not ready. Attempting on-demand initialization...")
         try:
             _, embed_dev = check_inference_devices()
@@ -402,6 +432,7 @@ def _compute_embedding(text: str) -> List[float]:
         except Exception as e:
             logger.error(f"On-demand initialization error: {e}")
             embed_init_error = f"On-demand initialization error: {e}"
+        _set_embed_metadata()
 
     if not embed_model or not embed_tokenizer:
         detail_msg = f"Embedding model not initialized: {embed_init_error}" if embed_init_error else "Embedding model not initialized. Check OpenVINO drivers and local model cache."
@@ -640,7 +671,7 @@ async def health():
     return {
         "status": status_str,
         "llm_hardware": llama.device if chat_ok else "Unknown",
-        "embed_hardware": active_embed_device,
+        "embed_hardware": active_embed_device if embed_model is not None else "not loaded",
         "llm_loaded": chat_ok,
         "embed_loaded": embed_model is not None,
         "available_devices": detected_devices,
@@ -860,7 +891,7 @@ async def switch_embed_model_status():
         "switch_status": embed_switch_status,
         "current_model": current_embed_repo,
         "embed_loaded": embed_model is not None,
-        "embed_hardware": active_embed_device,
+        "embed_hardware": active_embed_device if embed_model is not None else "not loaded",
     }
 
 @app.post("/api/embeddings")

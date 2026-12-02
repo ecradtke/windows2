@@ -59,6 +59,9 @@ def health_line(cfg) -> None:
               f"{d.get('current_model')} ctx {d.get('llm_max_context')} | embeddings: OpenVINO on {d.get('embed_hardware')}")
         sw = d.get("model_switch") or {}
         print(f"          chat model {sw.get('state')} {sw.get('error') or ''}")
+        if d.get("embed_hardware") != "NPU":
+            why = d.get("embed_error") or d.get("embed_fallback_reason") or "see scripts\\k13ctl logs openvino"
+            print(f"[!] embeddings are not on the NPU ({d.get('embed_hardware')}): {why}")
     except Exception:
         print("openvino: not responding yet (starting or loading models: scripts\\k13ctl logs openvino)")
 

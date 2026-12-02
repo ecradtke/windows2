@@ -15,6 +15,9 @@ Write-Host "OS: $($os.Caption) $($os.Version) (build $($os.BuildNumber))"
 Write-Host "CPU: $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
 Write-Host "RAM: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1)) GB total, $([math]::Round($os.FreePhysicalMemory / 1MB, 1)) GB free"
 
+$vc = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
+Write-Host "Visual C++ runtime: $(if ($vc -and $vc.Installed -eq 1) { $vc.Version } else { 'MISSING (winget install Microsoft.VCRedist.2015+.x64)' })"
+
 Hdr 'GPU and NPU devices and their drivers'
 Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "GPU: $($_.Name)   driver $($_.DriverVersion) ($($_.DriverDate))   status $($_.Status)" }
 $npu = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'NPU|AI Boost|Neural' }
