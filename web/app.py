@@ -117,11 +117,12 @@ DEFAULT_OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")   # Ope
 DEFAULT_QDRANT_HOST = os.getenv("QDRANT_URL", "http://127.0.0.1:6333")
 DEFAULT_COLLECTION = os.getenv("QDRANT_COLLECTION", "rss_articles")
 # Retrieval limits. The whole prompt sent to the LLM (system prompt + question + retrieved excerpts) is capped to
-# a token budget, the "Prompt Token Allowance" slider, so a large Top K cannot exhaust GPU memory (the KV cache
-# grows with the prompt). The slider starts at RAG_CONTEXT_TOKEN_BUDGET and goes up to RAG_CONTEXT_TOKEN_MAX.
+# a token budget, the "Prompt Token Allowance" slider. That slider is the ONLY prompt-size setting (no .env knobs,
+# no server-side cap): it starts at 32K and goes up to 128K. The only other limit is the active model's own context
+# window (prompt + answer must fit in it).
 TOP_K_MAX = int(os.getenv("TOP_K_MAX", "100"))
-RAG_CONTEXT_TOKEN_MAX = int(os.getenv("RAG_CONTEXT_TOKEN_MAX", "128000"))
-RAG_CONTEXT_TOKEN_BUDGET = min(int(os.getenv("RAG_CONTEXT_TOKEN_BUDGET", "32000")), RAG_CONTEXT_TOKEN_MAX)
+RAG_CONTEXT_TOKEN_MAX = 128000
+RAG_CONTEXT_TOKEN_BUDGET = 32000
 CONTEXT_PRESETS = [p for p in (8000, 16000, 32000, 64000, 128000) if p <= RAG_CONTEXT_TOKEN_MAX]
 BUDGET_MIN = 4000
 EXCERPT_MAX_CHARS = 300     # old fixed excerpt size, still the default of build_context()
@@ -134,7 +135,7 @@ MIN_CONTEXT_TOKENS = 1000   # room kept for excerpts when a very long question h
 # Excerpts are sent whole, most relevant first, until the budget is full. The first one that does not fit whole is
 # cut to the room left, but only if at least this many characters fit; the rest are left out. (Shrinking every
 # excerpt to fit them all once gave 127 scraps of 100 chars, ~70% titles and URLs, and garbled Phi-4 Mini.)
-MIN_EXCERPT_CHARS = max(100, int(os.getenv("MIN_EXCERPT_CHARS", "600")))
+MIN_EXCERPT_CHARS = 600
 
 
 # System prompt per "Analyst Persona"
@@ -617,8 +618,8 @@ st.sidebar.slider(
           "one is cut to the room left and the less relevant ones are left out. As a last resort a very long question "
           "is shortened. "
           "It is also capped to what the active model's context window can hold. More = slower first word and more "
-          f"GPU memory (the KV cache grows with the prompt). Default {RAG_CONTEXT_TOKEN_BUDGET:,} "
-          f"(RAG_CONTEXT_TOKEN_BUDGET), maximum {RAG_CONTEXT_TOKEN_MAX:,} (RAG_CONTEXT_TOKEN_MAX in .env)."),
+          f"GPU memory (the KV cache grows with the prompt). Default {RAG_CONTEXT_TOKEN_BUDGET:,}, "
+          f"maximum {RAG_CONTEXT_TOKEN_MAX:,}."),
 )
 with st.sidebar.container(key="ctx_presets"):
     _pcols = st.columns(len(CONTEXT_PRESETS))
@@ -639,15 +640,6 @@ except ValueError:
     MAX_NEW_TOKENS = 2048
 _active_meta = LLM_BY_REPO.get(_current_server_model)
 run_budget = effective_budget(ctx_budget, _active_meta.context if _active_meta else None, MAX_NEW_TOKENS)
-_model_budget = run_budget
-# The OpenVINO server refuses to send more than LLM_MAX_PROMPT_TOKENS to the GPU (a ~32K prompt crashed it on the
-# Lunar Lake iGPU). Stay ~5% under it, because the portal's token count is an estimate and the server's is exact.
-try:
-    SERVER_PROMPT_CAP = int(_health.get("max_prompt_tokens") or env_value("LLM_MAX_PROMPT_TOKENS", "12000"))
-except ValueError:
-    SERVER_PROMPT_CAP = 12000
-if SERVER_PROMPT_CAP > 0:
-    run_budget = min(run_budget, int(SERVER_PROMPT_CAP * 0.95))
 _sys_t = est_tokens(PERSONA_PROMPTS[persona_choice]) + PROMPT_OVERHEAD_TOKENS
 _full_excerpt_t = tokens_per_excerpt(EXCERPT_STORED_MAX)
 _excerpt_room = max(run_budget - _sys_t - 50, 0)  # ~50 tokens for a typical question
@@ -672,10 +664,7 @@ else:
     _budget_note = (f"Very large budget (~{_kb}KB): needs a 128k-context model and plenty of GPU memory. "
                     "Use 'Reload models' on the Model Switcher tab if memory runs low.")
 _budget_note += f" Covers system prompt (~{_sys_t:,} tok) + question + excerpts."
-if run_budget < _model_budget:
-    _budget_note += (f" ⚠️ Capped to {run_budget:,} tokens by the OpenVINO server's GPU limit "
-                     f"(LLM_MAX_PROMPT_TOKENS={SERVER_PROMPT_CAP:,} in .env; larger prompts crashed the server).")
-elif run_budget < ctx_budget and _active_meta:
+if run_budget < ctx_budget and _active_meta:
     _budget_note += (f" ⚠️ Capped to {run_budget:,} tokens: {_active_meta.name} has a {_active_meta.context // 1000}k "
                      f"context window and needs {MAX_NEW_TOKENS:,} for the answer.")
 _budget_hint.markdown(f'<div class="k-hint" style="margin-top:2px">{_budget_note}</div>', unsafe_allow_html=True)
@@ -1089,8 +1078,7 @@ if active_query:
                                       "Connection refused", "Server disconnected")):
                 full_response = (f"⚠️ The OpenVINO server stopped while answering (prompt ≈{_prompt_info.get('total', 0):,} "
                                  "tokens). It most likely ran out of GPU memory and is restarting, which takes a minute "
-                                 "or two. Lower the Prompt Token Allowance or Top K, or lower LLM_MAX_PROMPT_TOKENS in "
-                                 f".env, then ask again.\n\nDetails: {_es}")
+                                 "or two. Lower the Prompt Token Allowance, then ask again.\n\nDetails: {_es}")
             else:
                 full_response = f"⚠️ Generation error from OpenVINO: {_es}"
             message_placeholder.error(full_response)
