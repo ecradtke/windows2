@@ -498,7 +498,9 @@ except Exception:
     ollama_connected = is_openvino
 
 if is_openvino and llm_hw == "CPU":
-    st.sidebar.warning("⚠️ The chat model is running on the CPU (llama.cpp found no usable GPU).")
+    st.sidebar.warning("⚠️ The chat model is running on the CPU: llama-server did not put the model on the GPU "
+                       f"(layers on GPU: {_health.get('llm_gpu_layers') or 'none reported'}). "
+                       "Check with: ./scripts/diagnose-gpu.sh")
     if st.sidebar.button("⚡ Force Reload on GPU", use_container_width=True, key="btn_reload_gpu"):
         try:
             requests.post(f"{ollama_api}/api/reload", timeout=15)

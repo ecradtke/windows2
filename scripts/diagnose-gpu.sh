@@ -70,7 +70,8 @@ hdr "llama.cpp (chat engine)"
 LBIN="$(env_get LLAMA_SERVER_BIN /opt/k13/llama.cpp/build/bin/llama-server)"
 if [[ -x "$LBIN" ]]; then
   echo "binary: $LBIN   build: $(cat /opt/k13/llama.cpp/K13_BUILD 2>/dev/null || echo '?')"
-  "$LBIN" --list-devices 2>&1 | tail -n 6
+  echo "built with: $(grep -hoE '^GGML_(VULKAN|SYCL):BOOL=[A-Z]+' /opt/k13/llama.cpp/build/CMakeCache.txt 2>/dev/null | tr '\n' ' ')"
+  echo "devices llama.cpp sees:"; "$LBIN" --list-devices 2>&1 | tail -n 6
 else
   echo "[!] llama-server not found at $LBIN: run ./scripts/install-llama.sh"
 fi
@@ -81,8 +82,10 @@ hdr "What the running server reports (/healthz)"
 curl -fs --max-time 20 "http://127.0.0.1:${OV_PORT}/healthz" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-for k in ("status", "current_model", "llm_pipeline", "llm_device_name", "llm_gpu_layers", "llm_max_context", "llm_hardware", "embed_hardware", "available_devices", "llm_fallback_reason", "embed_fallback_reason", "llm_error", "embed_error"):
-    print(f"{k:22s} {d.get(k)}")' 2>/dev/null || echo "server not responding (still loading?)"
+for k in ("status", "current_model", "llm_pipeline", "llm_device_name", "llm_gpu_layers", "llm_gpu_buffers_mib", "llm_max_context", "llm_hardware", "embed_hardware", "available_devices", "llm_fallback_reason", "embed_fallback_reason", "llm_error", "embed_error"):
+    print(f"{k:22s} {d.get(k)}")
+print("llama-server device lines:")
+for l in d.get("llm_device_log") or []: print("   ", l)' 2>/dev/null || echo "server not responding (still loading?)"
 
 hdr "Recent k13-openvino log lines about devices"
 journalctl -u k13-openvino.service -b --no-pager 2>/dev/null \

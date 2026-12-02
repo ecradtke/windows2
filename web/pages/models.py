@@ -67,7 +67,8 @@ with c3:
     allow_cpu = env_value("SWITCH_ALLOW_CPU", "off").lower() in ("on", "1", "true", "yes")
     sub = (f"CPU fallback for large models: <b>{'on' if allow_cpu else 'off'}</b> (SWITCH_ALLOW_CPU in .env)<br>"
            "Off = a model that does not fit entirely on the GPU is rolled back to the current one."
-           f"<br>Memory: AI server {h.get('process_rss_mb', '?')} MB · llama-server {h.get('llama_rss_mb') or '?'} MB")
+           f"<br>Memory: AI server {h.get('process_rss_mb', '?')} MB · llama-server {h.get('llama_rss_mb') or '?'} MB RAM + "
+           f"{(h.get('memory') or {}).get('llama_gpu_mb') or '?'} MB GPU · free {(h.get('memory') or {}).get('available_mb', '?')} MB")
     st.markdown(status_card("Platform Directive", "llama.cpp + OpenVINO", sub, "", "layers", "#c084fc"), unsafe_allow_html=True)
 
 b2, b1, _ = st.columns([1.6, 1.3, 3])
@@ -84,7 +85,11 @@ if b2.button("♻️ Reload models (frees GPU / KV-cache memory)", use_container
     try:
         with st.spinner("Reloading models..."):
             fr = requests.post(f"{OPENVINO_URL}/api/free-memory", params={"reload_models": "true"}, timeout=600).json()
-        st.session_state.mdl_flash = (True, f"Server memory: {fr.get('rss_mb_before')} MB → {fr.get('rss_mb_after')} MB")
+        b, a = fr.get("before") or {}, fr.get("after") or {}
+        st.session_state.mdl_flash = (True, (
+            f"AI server {b.get('ai_server_rss_mb')} → {a.get('ai_server_rss_mb')} MB · "
+            f"llama-server RAM {b.get('llama_rss_mb')} → {a.get('llama_rss_mb')} MB, GPU {b.get('llama_gpu_mb')} → {a.get('llama_gpu_mb')} MB · "
+            f"system available {b.get('available_mb')} → {a.get('available_mb')} MB"))
     except Exception as e:
         st.session_state.mdl_flash = (False, f"Reload failed: {e}")
     st.rerun()

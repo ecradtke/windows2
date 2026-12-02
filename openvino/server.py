@@ -19,7 +19,6 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
 import numpy as np
-import torch
 import openvino as ov
 import requests
 
@@ -71,14 +70,20 @@ def process_rss_mb() -> Optional[float]:
 
 
 def child_rss_mb(pid: Optional[int]) -> Optional[float]:
-    try:
-        with open(f"/proc/{pid}/status") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return round(int(line.split()[1]) / 1024, 1)
-    except Exception:
-        pass
-    return None
+    return llama_chat.rss_mb(pid)
+
+
+def memory_report() -> Dict[str, Any]:
+    """Where the memory is: this server, llama-server (RAM + GPU buffers), the system, and leftover llama-servers."""
+    pid = llama.proc.pid if llama.alive() else None
+    return {
+        "ai_server_rss_mb": process_rss_mb(),
+        "llama_rss_mb": llama_chat.rss_mb(pid),
+        "llama_gpu_mb": llama_chat.gpu_mb(pid),
+        "ai_server_gpu_npu_mb": llama_chat.gpu_mb(os.getpid()),
+        "stray_llama_servers": llama_chat.stray_llama_pids(pid),
+        **llama_chat.system_memory(),
+    }
 
 
 def release_memory():
@@ -430,6 +435,7 @@ def _compute_embedding(text: str) -> List[float]:
         norm_embeddings = (embeddings / np.clip(norm, a_min=1e-9, a_max=None))[0].tolist()
         return norm_embeddings
     else:
+        import torch  # only for a non-OpenVINO embedding model; importing it at start-up costs ~300 MB of RAM
         inputs = embed_tokenizer(
             text, 
             padding="max_length" if pad_max else True, 
@@ -536,6 +542,7 @@ def run_generation(prompt: str, n_prompt: int, n_new: int, on_text, cancelled: t
     emit(think.flush())
     t_end = time.time()
     out = "".join(parts)
+    release_memory()   # hand the request's buffers back to the OS (glibc keeps them otherwise)
     logger.info(f"[answer] {current_llm_repo}: prompt {n_prompt:,} tokens, answer limit {n_new:,}, "
                 f"{len(out):,} chars in {t_end - t0:.1f}s: {out[:120]!r}")
     return {**build_gen_stats(final, n_prompt, n_new, out, t0, first[0], t_end),
@@ -652,8 +659,11 @@ async def health():
         "llm_backend": llama.backend,
         "llm_device_name": llama.device_name,
         "llm_gpu_layers": llama.offload,
+        "llm_gpu_buffers_mib": llama.gpu_buffers,
+        "llm_device_log": list(llama.device_log),
         "process_rss_mb": process_rss_mb(),
         "llama_rss_mb": child_rss_mb(llama.proc.pid) if chat_ok else None,
+        "memory": memory_report(),
         "llm_max_context": llm_max_context(),
         "max_new_tokens": MAX_NEW_TOKENS,
         "current_model": current_llm_repo,
@@ -710,14 +720,15 @@ async def reload_models():
 @app.post("/api/free-memory")
 async def free_memory(reload_models: bool = False):
     """Give unused memory back to the OS. reload_models=true also restarts llama-server and reloads embeddings."""
-    before = process_rss_mb()
+    before = memory_report()
     if reload_models:
         await asyncio.to_thread(_reload_current_models)
     else:
         await asyncio.to_thread(release_memory)
-    after = process_rss_mb()
-    logger.info(f"[free-memory] RSS {before} MB -> {after} MB (reload_models={reload_models})")
-    return {"rss_mb_before": before, "rss_mb_after": after, "reloaded": reload_models}
+    after = memory_report()
+    logger.info(f"[free-memory] reload_models={reload_models}: before {before} | after {after}")
+    return {"rss_mb_before": before["ai_server_rss_mb"], "rss_mb_after": after["ai_server_rss_mb"],
+            "before": before, "after": after, "reloaded": reload_models}
 
 
 @app.post("/api/switch-model")

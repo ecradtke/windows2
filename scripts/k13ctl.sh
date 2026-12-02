@@ -4,6 +4,7 @@
 #   k13ctl.sh {start|stop|restart} {qdrant|openvino|web|rss|all}
 #   k13ctl.sh logs {qdrant|openvino|web|rss}
 #   k13ctl.sh test          wait for the models, then embedding + chat smoke tests
+#   k13ctl.sh mem           memory per process (RAM + GPU buffers), leftover llama-servers, page cache
 #   k13ctl.sh probe         chat answers at several prompt sizes (scripts/chat-probe.sh)
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_lib.sh"
@@ -44,8 +45,11 @@ case "${1:-status}" in
     # waits for the models (first start downloads them), then one embedding + one chat answer
     python3 "$BASE_DIR/openvino/smoke_test.py" --url "http://127.0.0.1:${OV_PORT}" "${@:2}"
     ;;
+  mem)
+    python3 "$BASE_DIR/openvino/mem_report.py" "$OV_PORT"
+    ;;
   probe)
     shift; exec "$BASE_DIR/scripts/chat-probe.sh" "$@"
     ;;
-  *) sed -n 2,9p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n 2,10p "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

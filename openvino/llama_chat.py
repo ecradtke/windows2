@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import atexit
+import signal
 import subprocess
 import threading
 import time
@@ -125,6 +126,95 @@ def ensure_gguf(model_id: str) -> str:
 
 
 # ------------------------------------------------------------------------------
+# Memory helpers (all from /proc, no extra packages)
+# ------------------------------------------------------------------------------
+def rss_mb(pid: Optional[int]) -> Optional[float]:
+    """Resident memory of a process in MB (what 'top' shows as RES)."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except Exception:
+        pass
+    return None
+
+
+def gpu_mb(pid: Optional[int]) -> Optional[float]:
+    """GPU buffer memory a process holds, from the DRM fdinfo the xe/i915 drivers publish (drm-total-* keys).
+    On the Arc iGPU this is shared system RAM that 'top' does not count in RES."""
+    if not pid:
+        return None
+    seen, total = set(), 0.0
+    units = {"B": 1 / 2**20, "KiB": 1 / 1024, "MiB": 1, "GiB": 1024}
+    try:
+        fds = os.listdir(f"/proc/{pid}/fdinfo")
+    except Exception:
+        return None
+    for fd in fds:
+        try:
+            with open(f"/proc/{pid}/fdinfo/{fd}") as f:
+                text = f.read()
+        except Exception:
+            continue
+        cid = re.search(r"^drm-client-id:\s*(\d+)", text, re.M)
+        if not cid or cid.group(1) in seen:
+            continue
+        seen.add(cid.group(1))
+        for m in re.finditer(r"^drm-total-[\w-]+:\s*(\d+)\s*(B|KiB|MiB|GiB)?", text, re.M):
+            total += int(m.group(1)) * units.get(m.group(2) or "B", 1 / 2**20)
+    return round(total, 1) if seen else None
+
+
+def system_memory() -> Dict[str, float]:
+    """MemTotal / MemAvailable / page cache in MB."""
+    out = {}
+    try:
+        with open("/proc/meminfo") as f:
+            info = {l.split(":")[0]: int(l.split()[1]) for l in f if ":" in l}
+        out = {"total_mb": info["MemTotal"] // 1024, "available_mb": info["MemAvailable"] // 1024,
+               "page_cache_mb": (info.get("Cached", 0) + info.get("Buffers", 0)) // 1024}
+    except Exception:
+        pass
+    return out
+
+
+def drop_file_cache(path: Optional[str]) -> None:
+    """Ask the kernel to drop a model file from the page cache. Its weights already live in GPU buffers, so the
+    cached copy is ~5 GB of RAM that only looks free-able; pages still mapped by llama-server are kept."""
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def stray_llama_pids(own_pid: Optional[int]) -> List[int]:
+    """llama-server processes on our port that are not our current child (left over from a crash or a manual run)."""
+    found = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == own_pid:
+            continue
+        try:
+            with open(f"/proc/{d}/cmdline", "rb") as f:
+                argv = f.read().split(b"\0")
+        except Exception:
+            continue
+        if argv and argv[0].endswith(b"llama-server") and b"--port" in argv:
+            try:
+                if argv[argv.index(b"--port") + 1] == str(LLAMA_PORT).encode():
+                    found.append(int(d))
+            except IndexError:
+                pass
+    return found
+
+
+# ------------------------------------------------------------------------------
 # llama-server process
 # ------------------------------------------------------------------------------
 class LlamaServer:
@@ -142,7 +232,30 @@ class LlamaServer:
         self.backend: Optional[str] = None  # Vulkan, SYCL, ...
         self.offload: Optional[str] = None  # e.g. "37/37"
         self.tail = collections.deque(maxlen=40)
+        self.device_log = collections.deque(maxlen=30)   # llama-server's device / offload lines, shown in /healthz
+        self.gpu_buffers: Dict[str, float] = {}          # e.g. {"Vulkan0 model": 4455.0, "Vulkan0 KV": 2448.0} (MiB)
+        self._help: Optional[str] = None
+        self.gpu_devices: List[str] = []   # from `llama-server --list-devices`, e.g. ["Vulkan0: Intel(R) Graphics (LNL) ..."]
         atexit.register(self.stop)
+
+    def _probe_binary(self) -> None:
+        """Read the binary's --help (which flags this build has) and --list-devices (which GPUs it can use)."""
+        if self._help is not None:
+            return
+        try:
+            self._help = subprocess.run([LLAMA_SERVER_BIN, "--help"], capture_output=True, text=True, timeout=30).stdout
+        except Exception:
+            self._help = ""
+        try:
+            out = subprocess.run([LLAMA_SERVER_BIN, "--list-devices"], capture_output=True, text=True, timeout=60)
+            self.gpu_devices = [l.strip() for l in (out.stdout + out.stderr).splitlines()
+                                if re.match(r"\s*(Vulkan|SYCL|CUDA|ROCm)\d+:", l)]
+        except Exception:
+            self.gpu_devices = []
+        logger.info(f"[llama] GPUs llama.cpp can use: {self.gpu_devices or 'none'}")
+
+    def has_flag(self, flag: str) -> bool:
+        return bool(self._help) and re.search(rf"(^|[\s,]){re.escape(flag)}([\s,=]|$)", self._help, re.M) is not None
 
     # --- lifecycle -----------------------------------------------------------
     def args(self, model_path: str, ctx: int) -> List[str]:
@@ -152,6 +265,20 @@ class LlamaServer:
              "--jinja", "--no-webui"]
         if not LLAMA_THINKING:
             a += ["--reasoning-budget", "0"]   # Qwen3 & co. answer directly instead of hidden <think> reasoning
+        # Pin the GPU explicitly (first GPU from --list-devices, e.g. Vulkan0) so llama.cpp never picks the CPU
+        if self.gpu_devices and self.has_flag("--device"):
+            a += ["--device", self.gpu_devices[0].split(":")[0].strip()]
+        # Newer builds try to "fit" layers to the *free* device memory. On the Arc iGPU that memory is shared system
+        # RAM and Vulkan's free figure is low (~5 GB of 11 GB), so fitting is wrong here; we offload every layer.
+        if self._help and re.search(r"--fit[ =]\[?on\|off", self._help):
+            a += ["--fit", "off"]
+        # Newer builds keep old prompts' KV state in a host-RAM cache (--cache-ram, default up to 8 GB) so a repeated
+        # prompt starts faster. Every RAG question has a different prompt, so it only grows RAM after each chat.
+        if self.has_flag("--cache-ram"):
+            a += ["--cache-ram", "0"]
+        # Newer builds hide info lines by default; we need "offloaded N/M layers" and the buffer sizes in the log
+        if self.has_flag("--log-verbosity"):
+            a += ["--log-verbosity", "3"]
         return a + LLAMA_EXTRA_ARGS
 
     def start(self, model_id: str, model_path: str, ctx: int, timeout: float = 900) -> None:
@@ -160,8 +287,18 @@ class LlamaServer:
             raise RuntimeError(f"llama-server not found at {LLAMA_SERVER_BIN}. Run ./scripts/install-llama.sh "
                                "(or set LLAMA_SERVER_BIN in .env).")
         self.stop()
+        self._probe_binary()
         self.device, self.device_name, self.backend, self.offload = "Unknown", None, None, None
         self.tail.clear()
+        self.device_log.clear()
+        self.gpu_buffers.clear()
+        for pid in stray_llama_pids(None):
+            logger.warning(f"[llama] Stopping a leftover llama-server (pid {pid}) that holds port {LLAMA_PORT}")
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+        time.sleep(0.5)
         cmd = self.args(model_path, ctx)
         logger.info("[llama] Starting: " + " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -177,9 +314,20 @@ class LlamaServer:
             try:
                 if requests.get(f"{BASE_URL}/health", timeout=2).status_code == 200:
                     if self.device == "Unknown":
-                        self.device = "GPU" if self.backend else "CPU"
+                        # No "offloaded N/M layers" line: a Vulkan/SYCL model buffer still proves the weights are on the GPU
+                        # Otherwise: every layer was requested on the GPU, so it is there if llama.cpp lists a GPU.
+                        on_gpu = any(k.endswith(" model") for k in self.gpu_buffers) or bool(self.gpu_devices)
+                        self.device = "GPU" if on_gpu else "CPU"
+                    if self.gpu_devices and not self.device_name:
+                        m = re.match(r"\s*([A-Za-z]+)\d+:\s*(.+?)(\s+\(\d+ MiB.*)?$", self.gpu_devices[0])
+                        if m:
+                            self.backend = self.backend or m.group(1)
+                            self.device_name = m.group(2)
+                    if self.device == "GPU":
+                        drop_file_cache(model_path)   # weights are in GPU buffers now
                     logger.info(f"[llama] Ready: {model_id} on {self.device} ({self.device_name or self.backend or '?'}), "
-                                f"context {ctx:,} tokens, layers on GPU {self.offload or '?'}")
+                                f"context {ctx:,} tokens, layers on GPU {self.offload or '?'}, "
+                                f"RSS {rss_mb(self.proc.pid)} MB, GPU buffers {gpu_mb(self.proc.pid)} MB")
                     return
             except requests.RequestException:
                 pass
@@ -189,15 +337,22 @@ class LlamaServer:
 
     def stop(self) -> None:
         p, self.proc = self.proc, None
-        if p is None or p.poll() is not None:
-            return
-        logger.info("[llama] Stopping llama-server...")
-        p.terminate()
-        try:
-            p.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait(timeout=10)
+        old_path = self.model_path
+        if p is not None and p.poll() is None:
+            logger.info(f"[llama] Stopping llama-server (pid {p.pid})...")
+            p.terminate()
+            try:
+                p.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                logger.warning("[llama] llama-server did not stop in 20 s; killing it")
+                p.kill()
+                p.wait(timeout=10)
+        if p is not None and p.stdout:
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+        drop_file_cache(old_path)   # the old model's file pages are no longer needed
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -227,10 +382,16 @@ class LlamaServer:
             m = re.search(r"using device ([A-Za-z]+)\d* \((.*)\)( - |$)", line)
             if m:
                 self.backend, self.device_name = m.group(1), m.group(2)
-            m = re.search(r"ggml_(vulkan|sycl): (?:Device )?0[:=] ?(.+)", line, re.I)
+            m = re.search(r"ggml_(vulkan|sycl): (?:Device )?0\s*[:=]\s*(.+)", line, re.I)
             if m and not self.device_name:
                 self.backend = self.backend or m.group(1).capitalize()
                 self.device_name = m.group(2).split("|")[0].strip()
+            if re.search(r"vulkan|sycl|device|offload|buffer size|gpu|ggml_|fit", line, re.I) and len(self.device_log) < 30:
+                self.device_log.append(line.strip()[:200])
+            m = re.search(r"\b((?:Vulkan|SYCL|CUDA|ROCm)\d+)(?:_Host)? (model|KV|compute) buffer size\s*=\s*([\d.]+) MiB", line)
+            if m and "_Host" not in line:
+                self.gpu_buffers[f"{m.group(1)} {m.group(2)}"] = float(m.group(3))
+                self.backend = self.backend or re.sub(r"\d+$", "", m.group(1))
             m = re.search(r"offloaded (\d+)/(\d+) layers to GPU", line)
             if m:
                 n, total = int(m.group(1)), int(m.group(2))
