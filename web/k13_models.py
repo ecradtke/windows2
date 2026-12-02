@@ -39,10 +39,12 @@ CURATED_LLMS: tuple[LLMModel, ...] = (
     LLMModel("OpenVINO/gemma-4-E4B-it-int4-ov", "Gemma 4 E4B", "4B effective", 6.5, 128_000, ("general",),
              "Default model. Strong instruction following and long context for RAG summaries. Needs OpenVINO 2026.4+.",
              default=True),
-    LLMModel("OpenVINO/Phi-4-mini-instruct-int4-ov", "Phi-4 Mini", "3.8B", 2.5, 128_000, ("general", "coding"),
-             "Fast, compact and reliable. Good all-rounder for chat, RAG answers and small coding tasks.", recommended=True),
-    LLMModel("OpenVINO/Phi-3.5-mini-instruct-int4-ov", "Phi-3.5 Mini", "3.8B", 2.2, 128_000, ("general",),
-             "Light general model with a long context window and a small memory footprint."),
+    # Phi Mini models advertise 128k, but their long-context (LongRoPE) mode gives garbage on OpenVINO: past 4096
+    # tokens the answers are nonsense on GPU and CPU (measured with scripts/llm-probe.sh), so they are 4k here.
+    LLMModel("OpenVINO/Phi-4-mini-instruct-int4-ov", "Phi-4 Mini", "3.8B", 2.5, 4_096, ("general", "coding"),
+             "Fast and compact, but only ~4K tokens of context work on OpenVINO, so RAG gets few excerpts."),
+    LLMModel("OpenVINO/Phi-3.5-mini-instruct-int4-ov", "Phi-3.5 Mini", "3.8B", 2.2, 4_096, ("general",),
+             "Light and small, but only ~4K tokens of context work on OpenVINO."),
     LLMModel("OpenVINO/Qwen3-4B-int4-ov", "Qwen3 4B", "4B", 2.8, 32_000, ("reasoning", "coding"),
              "Small reasoning model (hidden <think> reasoning) that is also good at code."),
     LLMModel("OpenVINO/Llama-3.2-3B-Instruct-int4-ov", "Llama 3.2 3B", "3B", 2.0, 128_000, ("general",),
