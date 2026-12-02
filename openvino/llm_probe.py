@@ -23,7 +23,13 @@ def main():
     VLM = (os.path.exists(os.path.join(model_dir, "openvino_language_model.xml"))
            and not os.path.exists(os.path.join(model_dir, "openvino_model.xml")))
     Pipeline = ov_genai.VLMPipeline if VLM else ov_genai.LLMPipeline
-    only = sys.argv[2:]  # optional: names of settings to run
+    args = sys.argv[2:]
+    sizes = []  # --sizes 12000,16000,32000: test prompts of about these token counts instead of short/mid/long
+    if "--sizes" in args:
+        i = args.index("--sizes")
+        sizes = [int(x) for x in args[i + 1].split(",") if x.strip()]
+        args = args[:i] + args[i + 2:]
+    only = args  # optional: names of settings to run
 
     SETTINGS = [
         ("GPU default backend", "GPU", {}),
@@ -43,6 +49,17 @@ def main():
         "mid": facts_mid + ASK,   # ~3.3K tokens: under the 4096-token LongRoPE switch of Phi models
         "long": facts + ASK,      # ~6.3K tokens: over it
     }
+    if sizes:
+        QUESTIONS = {"short": QUESTIONS["short"]}
+        for target in sizes:
+            n_items, text = 50, ""
+            while True:
+                text = " ".join(f"Item {i} is painted {colors[(i * 5) % 8]} and was built in {1900 + i}."
+                                for i in range(1, n_items + 1))
+                if len(tok(text, add_special_tokens=False)["input_ids"]) >= target - 40:
+                    break
+                n_items += 50
+            QUESTIONS[f"{target // 1000}K"] = text + ASK
     prompts = {k: tok.apply_chat_template([{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True)
                for k, q in QUESTIONS.items()}
     for k, p in prompts.items():
@@ -68,9 +85,9 @@ def main():
                 t0 = time.time()
                 out = pipe.generate(p, generation_config=cfg) if VLM else pipe.generate(p, cfg)
                 text = out if isinstance(out, str) else (getattr(out, "texts", None) or [str(out)])[0]
-                print(f"    {k:5s} ({time.time() - t0:5.1f}s): {text.strip()[:160]!r}")
+                print(f"    {k:6s} ({time.time() - t0:5.1f}s): {text.strip()[:160]!r}")
             except Exception as e:
-                print(f"    {k:5s} FAILED: {str(e)[:300]}")
+                print(f"    {k:6s} FAILED: {str(e)[:300]}")
         del pipe
         sys.stdout.flush()
 
