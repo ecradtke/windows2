@@ -41,7 +41,7 @@ class Service:
 # The allowlist. The portal can't stop itself (it would have no page left to start it again from),
 # so k13-web only offers restart. Starting k13-rss-sync.service runs one sync right away.
 SERVICES: tuple[Service, ...] = (
-    Service("openvino", "k13-openvino.service", "OpenVINO server",
+    Service("openvino", "k13-openvino.service", "AI server (llama.cpp + OpenVINO)",
             "Chat LLM on the Intel GPU, embeddings on the Intel NPU", ("start", "stop", "restart"), health="openvino"),
     Service("qdrant", "k13-qdrant.service", "Qdrant", "Vector database (rss_articles)",
             ("start", "stop", "restart"), health="qdrant"),

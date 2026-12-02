@@ -1,4 +1,4 @@
-"""Model Switcher page: Intel GPU / NPU status, curated OpenVINO LLM cards, embedding model and memory controls."""
+"""Model Switcher page: Intel GPU / NPU status, curated GGUF chat models (llama.cpp), embedding model and memory controls."""
 import html
 import os
 import time
@@ -17,12 +17,12 @@ apply_theme()
 top_nav()
 
 OPENVINO_URL = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
-DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "OpenVINO/gemma-4-E4B-it-int4-ov")
+DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "Qwen/Qwen3-8B-GGUF:Q4_K_M")
 esc = html.escape
 
-page_title("cpu", "Intel Hardware Accelerators & OpenVINO Engine",
-           "OpenVINO GenAI runtime partition: chat & reasoning LLMs run on the Intel Arc GPU (/dev/dri) as INT4 models, "
-           "embeddings are pinned to the Intel NPU (/dev/accel/accel0).")
+page_title("cpu", "Intel Hardware Accelerators: llama.cpp + OpenVINO",
+           "Split by device: chat models run in llama.cpp (llama-server, GGUF) on the Intel Arc GPU (/dev/dri), "
+           "embeddings run in OpenVINO on the Intel NPU (/dev/accel/accel0).")
 
 server_health.clear()  # this page should always show the live state
 h = server_health(OPENVINO_URL) or {}
@@ -43,8 +43,10 @@ with c1:
     else:
         on_gpu = h.get("llm_loaded") and str(llm_dev).startswith("GPU")
         value = "Active & Hosting LLM" if on_gpu else (f"LLM on {esc(llm_dev)}" if h.get("llm_loaded") else "LLM not loaded")
-        sub = (f"Device: {esc(details.get('GPU', 'GPU'))}<br>Model: {esc(model_label(current))}<br>"
-               f"Pipeline: openvino_genai {esc(h.get('llm_pipeline', 'LLMPipeline'))} / INT4")
+        ctx = h.get("llm_max_context")
+        sub = (f"Device: {esc(str(h.get('llm_device_name') or details.get('GPU', 'GPU')))}<br>Model: {esc(model_label(current))}"
+               f"{f' · {int(ctx):,} tok context' if ctx else ''}<br>"
+               f"Engine: {esc(h.get('llm_pipeline', 'llama.cpp'))} · layers on GPU {esc(str(h.get('llm_gpu_layers') or '?'))}")
         if h.get("llm_fallback_reason"):
             sub += f"<br>Fallback: {esc(str(h['llm_fallback_reason'])[:120])}"
         st.markdown(status_card("Intel Arc GPU (/dev/dri)", value, sub, "on" if on_gpu else "wait", "cpu"), unsafe_allow_html=True)
@@ -64,9 +66,9 @@ with c2:
 with c3:
     allow_cpu = env_value("SWITCH_ALLOW_CPU", "off").lower() in ("on", "1", "true", "yes")
     sub = (f"CPU fallback for large models: <b>{'on' if allow_cpu else 'off'}</b> (SWITCH_ALLOW_CPU in .env)<br>"
-           "Off = a switch that only fits on the CPU is rolled back to the current model."
-           f"<br>Server memory: {h.get('process_rss_mb', '?')} MB")
-    st.markdown(status_card("Platform Directive", "Native OpenVINO", sub, "", "layers", "#c084fc"), unsafe_allow_html=True)
+           "Off = a model that does not fit entirely on the GPU is rolled back to the current one."
+           f"<br>Memory: AI server {h.get('process_rss_mb', '?')} MB · llama-server {h.get('llama_rss_mb') or '?'} MB")
+    st.markdown(status_card("Platform Directive", "llama.cpp + OpenVINO", sub, "", "layers", "#c084fc"), unsafe_allow_html=True)
 
 b2, b1, _ = st.columns([1.6, 1.3, 3])
 if llm_dev == "CPU" and b1.button("⚡ Force reload on GPU", use_container_width=True):
@@ -77,8 +79,8 @@ if llm_dev == "CPU" and b1.button("⚡ Force reload on GPU", use_container_width
         st.session_state.mdl_flash = (False, f"Reload error: {e}")
     st.rerun()
 if b2.button("♻️ Reload models (frees GPU / KV-cache memory)", use_container_width=True,
-             help="Reloads the current LLM and embedding model. Drops the LLM's KV cache, which grows with long RAG "
-                  "prompts. Takes about a minute; chat is unavailable meanwhile."):
+             help="Restarts llama-server with the current chat model and reloads the embedding model. "
+                  "Takes under a minute; chat is unavailable meanwhile."):
     try:
         with st.spinner("Reloading models..."):
             fr = requests.post(f"{OPENVINO_URL}/api/free-memory", params={"reload_models": "true"}, timeout=600).json()
@@ -98,9 +100,9 @@ elif state == "error" and error:
 # ------------------------------------------------------------------------------ curated models
 hl, hr = st.columns([4, 1.2], vertical_alignment="bottom")
 with hl:
-    section("zap", "Curated OpenVINO INT4 Models")
-    st.caption("Pre-converted INT4 models from the OpenVINO organization on Hugging Face, run on the Intel Arc GPU. "
-               "The first switch to a model downloads it.")
+    section("zap", "Curated GGUF Chat Models (llama.cpp)")
+    st.caption("Q4_K_M GGUF models from Hugging Face, run by llama.cpp on the Intel Arc GPU. The first switch to a "
+               "model downloads it. A model that does not fit in memory at its context size is rolled back.")
 hr.markdown(f'<div class="mono" style="text-align:right;font-size:.8rem;color:#94a3b8">Active: '
             f'<b style="color:#7dd3fc">{esc(current.split("/")[-1])}</b></div>', unsafe_allow_html=True)
 
@@ -130,7 +132,7 @@ for i in range(0, len(shown), 2):
         if is_active:
             tags += '<span class="k-tag active">Active</span>'
         with col:
-            with st.container(key=f"card_m{i}_{m.repo.replace('/', '_').replace('.', '_')}"):
+            with st.container(key=f"card_m{i}_{m.repo.replace('/', '_').replace('.', '_').replace(':', '_')}"):
                 st.markdown(
                     f'<span class="k-size">~{m.size_gb:g} GB</span>'
                     f'<b style="font-size:1rem">{esc(m.name)} {m.badge}</b>{tags}'
@@ -144,8 +146,9 @@ for i in range(0, len(shown), 2):
                           disabled=is_active or state == "loading", use_container_width=True, on_click=do_switch, args=(m.repo,))
 
 with st.expander("✏️ Custom Hugging Face repo"):
-    custom = st.text_input("Hugging Face repo", placeholder="OpenVINO/<model>-int4-ov",
-                           help="Any OpenVINO-converted repo, e.g. one ending in -int4-ov.").strip()
+    custom = st.text_input("Hugging Face GGUF repo", placeholder="<owner>/<model>-GGUF:Q4_K_M",
+                           help="Any GGUF repo plus the quantization (Q4_K_M, Q5_K_M, Q8_0, ...) or file name after ':'. "
+                                "Models not in the list run with a 16K context.").strip()
     if st.button("Switch to custom model", disabled=not custom or state == "loading"):
         do_switch(custom)
         st.rerun()

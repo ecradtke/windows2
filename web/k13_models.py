@@ -33,47 +33,30 @@ CATEGORY_LABELS = {
     "heavy": ("Heavyweight", ":material/stacks:"),
 }
 
-# Pre-converted OpenVINO INT4 models on the Hugging Face Hub. The 12-14B class needs a lot of GPU-accessible
-# memory: if a model does not fit on the GPU the switch is rolled back and the previous model stays loaded.
+# GGUF chat models run by llama.cpp (llama-server) on the Intel Arc GPU. The id is "<hf-repo>:<quant>"; the first
+# switch to a model downloads it. `context` is the window llama-server is started with on this machine and must match
+# CHAT_MODELS in openvino/llama_chat.py (the server reports it as llm_max_context, which wins if they differ).
+# llama-server reserves the whole KV cache at load time, so a model that does not fit fails the switch (rolled back).
 CURATED_LLMS: tuple[LLMModel, ...] = (
-    # Gemma 4 E4B: 128k advertised, but on the K13 32K tokens ran out of memory; 24.6K worked (llm-probe --sizes)
-    LLMModel("OpenVINO/gemma-4-E4B-it-int4-ov", "Gemma 4 E4B", "4B effective", 6.5, 24_576, ("general",),
-             "Default model. Strong instruction following; ~24K tokens of context fit this machine's memory. "
-             "Needs OpenVINO 2026.4+.",
-             default=True),
-    # Phi Mini models advertise 128k, but their long-context (LongRoPE) mode gives garbage on OpenVINO: past 4096
-    # tokens the answers are nonsense on GPU and CPU (measured with scripts/llm-probe.sh), so they are 4k here.
-    LLMModel("OpenVINO/Phi-4-mini-instruct-int4-ov", "Phi-4 Mini", "3.8B", 2.5, 4_096, ("general", "coding"),
-             "Fast and compact, but only ~4K tokens of context work on OpenVINO, so RAG gets few excerpts."),
-    LLMModel("OpenVINO/Phi-3.5-mini-instruct-int4-ov", "Phi-3.5 Mini", "3.8B", 2.2, 4_096, ("general",),
-             "Light and small, but only ~4K tokens of context work on OpenVINO."),
-    LLMModel("OpenVINO/Qwen3-4B-int4-ov", "Qwen3 4B", "4B", 2.8, 32_000, ("reasoning", "coding"),
-             "Small reasoning model (hidden <think> reasoning) that is also good at code."),
-    LLMModel("OpenVINO/Llama-3.2-3B-Instruct-int4-ov", "Llama 3.2 3B", "3B", 2.0, 128_000, ("general",),
-             "Meta's dependable small model. Quick answers, low VRAM."),
-    LLMModel("OpenVINO/gemma-3-4b-it-int4-ov", "Gemma 3 4B", "4B", 2.5, 128_000, ("general",),
-             "Google's 4B model. Proven fallback if Gemma 4 does not load on your OpenVINO version."),
-    LLMModel("OpenVINO/Qwen2.5-7B-Instruct-int4-ov", "Qwen2.5 7B Instruct", "7B", 4.3, 32_000, ("general", "coding"),
-             "Excellent news summaries. Small KV cache, so long RAG contexts stay affordable.", recommended=True),
-    LLMModel("OpenVINO/Mistral-7B-Instruct-v0.3-int4-ov", "Mistral 7B v0.3", "7B", 4.2, 32_000, ("general",),
-             "Clean, concise writing style. 32k context."),
-    LLMModel("OpenVINO/Llama-3.1-8B-Instruct-int4-ov", "Llama 3.1 8B Instruct", "8B", 4.8, 128_000, ("general",),
-             "Larger Meta model with a 128k context window."),
-    LLMModel("OpenVINO/Qwen3-8B-int4-ov", "Qwen3 8B", "8B", 5.5, 32_000, ("reasoning", "coding", "general"),
-             "Best quality in the 8B class for analysis and code. Needs 6 GB+ of GPU memory.", badge="🔥"),
-    LLMModel("OpenVINO/gemma-3-12b-it-int4-ov", "Gemma 3 12B", "12B", 7.5, 128_000, ("heavy", "general"),
-             "Needs more than 8 GB of GPU memory."),
-    LLMModel("OpenVINO/Qwen3-14B-int4-ov", "Qwen3 14B", "14B", 8.5, 32_000, ("heavy", "reasoning"),
-             "Deep reasoning. Needs more than 9 GB of GPU memory."),
-    LLMModel("OpenVINO/Qwen2.5-14B-Instruct-int4-ov", "Qwen2.5 14B Instruct", "14B", 8.5, 32_000, ("heavy", "general"),
-             "Higher quality summaries. Needs more than 9 GB of GPU memory."),
-    LLMModel("OpenVINO/phi-4-int4-ov", "Phi-4 14B", "14B", 8.5, 16_000, ("heavy", "reasoning"),
-             "Strong math and logic. Needs more than 9 GB of GPU memory; 16k context."),
+    LLMModel("Qwen/Qwen3-8B-GGUF:Q4_K_M", "Qwen3 8B", "8B", 5.0, 32_768, ("reasoning", "coding", "general"),
+             "Default model. Best quality in the 8B class for analysis, RAG and code; answers directly "
+             "(thinking off, LLM_THINKING in .env).", default=True, recommended=True, badge="🔥"),
+    LLMModel("unsloth/gemma-4-E4B-it-GGUF:Q4_K_M", "Gemma 4 E4B", "4B effective", 5.0, 32_768, ("general",),
+             "Strong instruction following and clean summaries. On OpenVINO it ran out of memory at 32K; "
+             "llama.cpp's sliding-window KV cache is much smaller. Check with ./scripts/chat-probe.sh."),
+    LLMModel("unsloth/Phi-4-mini-instruct-GGUF:Q4_K_M", "Phi-4 Mini", "3.8B", 2.5, 32_768, ("general", "coding"),
+             "Fast and compact. llama.cpp handles its long-context (LongRoPE) mode, which broke past 4K on OpenVINO."),
+    LLMModel("Qwen/Qwen3-4B-GGUF:Q4_K_M", "Qwen3 4B", "4B", 2.5, 32_768, ("reasoning", "coding"),
+             "Small, quick Qwen3. Good when you want faster answers than the 8B."),
+    LLMModel("ggml-org/gemma-3-4b-it-GGUF:Q4_K_M", "Gemma 3 4B", "4B", 2.5, 32_768, ("general",),
+             "Proven fallback if the Gemma 4 GGUF does not load on your llama.cpp build."),
+    LLMModel("bartowski/Meta-Llama-3.1-8B-Instruct-GGUF:Q4_K_M", "Llama 3.1 8B Instruct", "8B", 4.9, 32_768,
+             ("general",), "Meta's dependable 8B model."),
 )
 LLM_BY_REPO = {m.repo: m for m in CURATED_LLMS}
 
 CURATED_EMBED_MODELS = {
-    "BAAI/bge-base-en-v1.5": "BGE Base ⭐  •  768 dims  •  ~430 MB  (default, NPU)",
+    "BAAI/bge-base-en-v1.5": "BGE Base ⭐  •  768 dims  •  ~430 MB  (default, OpenVINO on the NPU)",
     "BAAI/bge-small-en-v1.5": "BGE Small  •  384 dims  •  ~90 MB  (faster, lower quality)",
 }
 EMBED_DIMS = {"BAAI/bge-base-en-v1.5": 768, "BAAI/bge-small-en-v1.5": 384}

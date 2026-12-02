@@ -1,5 +1,11 @@
+"""K13 AI server (port 11434): embeddings with OpenVINO on the Intel NPU, chat with llama.cpp on the Intel Arc GPU.
+
+Embeddings (bge) are compiled by OpenVINO for the NPU, in this process. Chat runs in llama.cpp's llama-server
+(Vulkan or SYCL build, GGUF models), started and supervised by this process (openvino/llama_chat.py). The API is
+unchanged for the portal, the RSS sync and the brief script: Ollama-style /api/chat, /api/generate, /api/embed,
+/api/embeddings, /api/count_tokens, /api/switch-model, /healthz, plus OpenAI /v1/embeddings.
+"""
 import os
-import sys
 import asyncio
 import time
 import json
@@ -9,13 +15,13 @@ import logging
 from typing import List, Optional, Dict, Any, Union
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
 import numpy as np
 import torch
 import openvino as ov
-from transformers import AutoTokenizer
+import requests
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,31 +29,31 @@ logging.basicConfig(
 )
 logger = logging.getLogger("openvino-server")
 
+import llama_chat  # noqa: E402  (after logging is configured)
+from llama_chat import LlamaServer, ThinkFilter  # noqa: E402
+
 # ------------------------------------------------------------------------------
-# Configuration & Hardware Devices
+# Configuration
 # ------------------------------------------------------------------------------
 MODELS_DIR = os.getenv("MODELS_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
 CACHE_DIR = os.getenv("OV_CACHE_DIR", os.path.join(MODELS_DIR, ".cache"))
 os.makedirs(MODELS_DIR, exist_ok=True)
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-INFERENCE_DEVICE = os.getenv("LLM_DEVICE") or os.getenv("INFERENCE_DEVICE", "GPU")
 EMBED_DEVICE = os.getenv("EMBED_DEVICE", "NPU")
-DEFAULT_LLM_REPO = os.getenv("DEFAULT_MODEL") or os.getenv("DEFAULT_MODEL_REPO", "OpenVINO/gemma-4-E4B-it-int4-ov")
+DEFAULT_LLM_REPO = (os.getenv("CHAT_MODEL") or "").strip() or llama_chat.DEFAULT_CHAT_MODEL
 DEFAULT_EMBED_REPO = os.getenv("EMBED_MODEL") or os.getenv("DEFAULT_EMBED_REPO", "BAAI/bge-base-en-v1.5")
-# Reasoning models (Qwen3, ...) burn their token budget on hidden <think> reasoning and can run out
-# before writing an answer. Thinking is OFF by default; set LLM_THINKING=on to allow it.
 # A model switch that only fits on the CPU is treated as a failure (and rolled back) unless this is on.
 SWITCH_ALLOW_CPU = os.getenv("SWITCH_ALLOW_CPU", "off").strip().lower() in ("on", "1", "true", "yes")
-LLM_THINKING = os.getenv("LLM_THINKING", "off").strip().lower() in ("on", "1", "true", "yes")
+LLM_THINKING = llama_chat.LLAMA_THINKING
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "2048"))
 # The prompt size is set only by the portal's Prompt Token Allowance slider; the server sends prompts as they are.
 HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN") or None
 if HF_TOKEN:
     HF_TOKEN = HF_TOKEN.strip() or None
 
-# One inference at a time per device (the pipelines are not thread-safe), but the GPU (LLM)
-# and NPU (embeddings) locks are independent so both devices can work at the same time.
+# The NPU embedding model is not thread-safe: one embedding at a time. llama-server queues chat requests itself
+# (one slot), and llm_lock only serialises model switches and reloads against each other.
 llm_lock = threading.Lock()
 embed_lock = threading.Lock()
 
@@ -64,9 +70,19 @@ def process_rss_mb() -> Optional[float]:
     return None
 
 
+def child_rss_mb(pid: Optional[int]) -> Optional[float]:
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024, 1)
+    except Exception:
+        pass
+    return None
+
+
 def release_memory():
-    """Run the garbage collector, then hand freed heap pages back to the OS. Without malloc_trim,
-    glibc keeps freed memory reserved inside the process, so RES stays high after a big request."""
+    """Run the garbage collector, then hand freed heap pages back to the OS."""
     import gc
     gc.collect()
     try:
@@ -75,207 +91,44 @@ def release_memory():
     except Exception:
         pass
 
-llm_pipeline = None
-# True when the loaded chat model is a vision-language export (Gemma 3/4 and similar), run via VLMPipeline
-llm_is_vlm = False
-# Usable context (prompt + answer, in tokens) of the loaded model when it is smaller than its advertised one:
-# 4096 for LongRoPE models (Phi-4 Mini, Phi-3.5 Mini), see longrope_original_ctx(). None = no extra limit.
-llm_max_context = None
-llm_tokenizer = None
+
+llama = LlamaServer()
 embed_model = None
 embed_tokenizer = None
 active_models_metadata = {}
-active_llm_device = "Unknown"
 active_embed_device = "Unknown"
 llm_init_error = None
 embed_init_error = None
-# Why the last GPU/NPU compile failed when the model then fell back to the CPU (kept for /healthz)
-llm_fallback_reason = None
 embed_fallback_reason = None
 current_llm_repo = DEFAULT_LLM_REPO
 current_embed_repo = DEFAULT_EMBED_REPO
 model_switch_status: Dict[str, Any] = {"state": "idle", "model": DEFAULT_LLM_REPO, "error": None}
 embed_switch_status: Dict[str, Any] = {"state": "idle", "model": DEFAULT_EMBED_REPO, "error": None}
 
+
+def llm_ready() -> bool:
+    return llama.alive() and model_switch_status["state"] != "loading"
+
+
+def llm_max_context() -> Optional[int]:
+    return llama.ctx if llama.alive() else None
+
+
 # ------------------------------------------------------------------------------
-# OpenVINO Runtime & Models Initialization
+# OpenVINO embeddings on the NPU
 # ------------------------------------------------------------------------------
 def check_inference_devices():
-    """Identifies optimal Intel hardware targets: GPU for LLM, NPU for Embeddings."""
+    """(chat device, embedding device). Chat always targets the GPU through llama.cpp; the embedding model targets
+    the NPU when OpenVINO sees one."""
     try:
-        import openvino as ov
-        core = ov.Core()
-        devices = core.available_devices
+        devices = ov.Core().available_devices
         logger.info(f"OpenVINO detected available devices: {devices}")
-        
-        # LLM target: Intel GPU prioritized per user request
-        req_llm = os.getenv("LLM_DEVICE") or os.getenv("INFERENCE_DEVICE", "GPU")
-        matching_gpu = next((d for d in devices if d == req_llm or (req_llm.startswith("GPU") and d.startswith("GPU"))), None)
-        if matching_gpu:
-            llm_dev = matching_gpu
-            logger.info(f"[✓] Intel {llm_dev} selected for LLM inference.")
-        elif any(d.startswith("GPU") for d in devices):
-            llm_dev = next(d for d in devices if d.startswith("GPU"))
-            logger.info(f"[✓] Intel {llm_dev} selected for LLM inference.")
-        else:
-            llm_dev = req_llm
-            logger.info(f"[✓] Intel {llm_dev} targeted for LLM inference.")
-
-        # Embedding target: Intel NPU prioritized per user request
         req_embed = os.getenv("EMBED_DEVICE", "NPU")
-        matching_npu = next((d for d in devices if d == req_embed or (req_embed.startswith("NPU") and d.startswith("NPU"))), None)
-        if matching_npu:
-            embed_dev = matching_npu
-            logger.info(f"[✓] Intel {embed_dev} selected for embedding generation.")
-        elif any(d.startswith("NPU") for d in devices):
-            embed_dev = next(d for d in devices if d.startswith("NPU"))
-            logger.info(f"[✓] Intel {embed_dev} selected for embedding generation.")
-        else:
-            embed_dev = req_embed
-            logger.info(f"[✓] Intel {embed_dev} targeted for embedding generation.")
-
-        return llm_dev, embed_dev
+        embed_dev = next((d for d in devices if d == req_embed or d.startswith(req_embed)), req_embed)
+        return "GPU", embed_dev
     except Exception as e:
         logger.error(f"Error checking OpenVINO devices: {e}")
         return "GPU", "NPU"
-
-
-LLM_IR_FILE = "openvino_model.xml"            # plain text LLM export (Qwen, Phi, Llama, ...)
-VLM_IR_FILE = "openvino_language_model.xml"   # vision-language export (Gemma 3, Gemma 4 E2B/E4B, ...)
-
-
-def llm_ir_present(model_dir: str) -> bool:
-    """True when either kind of OpenVINO LLM export is already on disk."""
-    return any(os.path.exists(os.path.join(model_dir, f)) for f in (LLM_IR_FILE, VLM_IR_FILE))
-
-
-def is_vlm_dir(model_dir: str) -> bool:
-    return os.path.exists(os.path.join(model_dir, VLM_IR_FILE)) and not os.path.exists(os.path.join(model_dir, LLM_IR_FILE))
-
-
-def longrope_original_ctx(model_dir: str) -> Optional[int]:
-    """original_max_position_embeddings (e.g. 4096) when the model uses LongRoPE (Phi-3.5 Mini, Phi-4 Mini), else None.
-
-    LongRoPE models switch their rotary position scaling from 'short' to 'long' factors once the sequence is longer
-    than original_max_position_embeddings. Measured on the K13 (OpenVINO/GenAI 2026.4.1, OpenVINO/Phi-4-mini-instruct-
-    int4-ov, ./scripts/llm-probe.sh): a 3.3K-token prompt is answered correctly on GPU and CPU, a 6.3K-token prompt
-    comes out as garbage ('in ( ( ( and and ...') on GPU and CPU, with the default and the SDPA backend alike. So the
-    long-context path of this export does not work, and the whole sequence (prompt + answer) must stay under the
-    switch: the server reports it as llm_max_context, the portal fits prompts to it, and answers are capped to it.
-    """
-    try:
-        with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception:
-        return None
-    for c in (cfg, cfg.get("text_config") or {}):
-        rs = c.get("rope_scaling") or {}
-        kind = str(rs.get("rope_type") or rs.get("type") or "").lower()
-        if kind in ("longrope", "su"):
-            return int(c.get("original_max_position_embeddings") or 4096)
-    return None
-
-
-# Largest sequence (prompt + answer, real tokens) measured to work on the K13 (Core Ultra 7 256V, shared memory) with
-# ./scripts/llm-probe.sh --sizes. Gemma 4 E4B answered correctly at 12K, 16K and 24.6K tokens; at 32K the process ran
-# out of memory (OOM-killed in the probe, garbage answers in the server). Models not listed use their full window.
-MEASURED_MAX_CONTEXT = {
-    "OpenVINO/gemma-4-E4B-it-int4-ov": 24_576,
-}
-
-
-def ensure_llm_downloaded(target_repo: str):
-    """Download an LLM repo from Hugging Face if it is not already on disk (raises on failure)."""
-    from huggingface_hub import snapshot_download
-    model_local_dir = os.path.join(MODELS_DIR, target_repo.split("/")[-1].lower())
-    if llm_ir_present(model_local_dir):
-        return
-    logger.info(f"Downloading LLM model from Hugging Face: {target_repo}...")
-    snapshot_download(
-        repo_id=target_repo,
-        local_dir=model_local_dir,
-        token=HF_TOKEN,
-        allow_patterns=["*.xml", "*.bin", "*.json", "*.txt", "*.model", "*.py", "*.jinja"]
-    )
-
-
-def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
-    global llm_pipeline, llm_tokenizer, active_llm_device, llm_init_error, current_llm_repo, llm_is_vlm, llm_fallback_reason
-    global llm_max_context
-    import openvino_genai as ov_genai
-    from huggingface_hub import snapshot_download
-
-    target_repo = repo_id or DEFAULT_LLM_REPO
-    repo_name = target_repo.split("/")[-1]
-    model_local_dir = os.path.join(MODELS_DIR, repo_name.lower())
-    model_path = model_local_dir
-
-    # Download if not already present
-    if not llm_ir_present(model_local_dir):
-        logger.info(f"Downloading LLM model from Hugging Face: {target_repo}...")
-        try:
-            snapshot_download(
-                repo_id=target_repo,
-                local_dir=model_local_dir,
-                token=HF_TOKEN,
-                allow_patterns=["*.xml", "*.bin", "*.json", "*.txt", "*.model", "*.py", "*.jinja"]
-            )
-        except Exception as de:
-            logger.error(f"Failed to download LLM model {target_repo}: {de}")
-            llm_init_error = f"Download error: {de}"
-            return
-
-    try:
-        llm_tokenizer = AutoTokenizer.from_pretrained(model_local_dir, trust_remote_code=True)
-        logger.info(f"[✓] Tokenizer loaded successfully for {target_repo}.")
-    except Exception as te:
-        logger.warning(f"Could not load AutoTokenizer from {model_local_dir}: {te}")
-
-    # Determine target device — env var takes precedence over the argument.
-    target_device = os.getenv("LLM_DEVICE") or os.getenv("INFERENCE_DEVICE") or device or "GPU"
-
-    vlm = is_vlm_dir(model_local_dir)
-    PipelineClass = ov_genai.VLMPipeline if vlm else ov_genai.LLMPipeline
-    kind = "VLMPipeline (vision-language export, used for text chat)" if vlm else "LLMPipeline"
-    longrope_ctx = None if vlm else longrope_original_ctx(model_local_dir)
-    if longrope_ctx:
-        logger.info(f"[longrope] {target_repo} uses LongRoPE: its long-context mode gives garbage on OpenVINO, "
-                    f"so prompt + answer are limited to {longrope_ctx} tokens.")
-    limits = [c for c in (longrope_ctx, MEASURED_MAX_CONTEXT.get(target_repo)) if c]
-    max_ctx = min(limits) if limits else None
-    if max_ctx and max_ctx != longrope_ctx:
-        logger.info(f"[context] {target_repo}: prompt + answer limited to {max_ctx} tokens (largest size that "
-                    "worked on this machine, see MEASURED_MAX_CONTEXT).")
-    logger.info(f"Compiling LLM pipeline [{target_repo}] on Intel {target_device} with {kind}...")
-    try:
-        # No extra plugin properties: KV_CACHE_PRECISION/ENABLE_MMAP/CACHE_DIR overrides broke GPU execution.
-        llm_pipeline = PipelineClass(model_path, target_device)
-        llm_max_context = max_ctx
-        llm_is_vlm = vlm
-        llm_fallback_reason = None
-        active_llm_device = target_device
-        current_llm_repo = target_repo
-        llm_init_error = None
-        logger.info(f"[✓] LLM pipeline [{target_repo}] loaded on Intel {target_device}.")
-        return
-    except Exception as e:
-        logger.error(f"Failed to load LLM [{target_repo}] on Intel {target_device}: {e}")
-        llm_init_error = f"{target_device} compilation failed: {e}"
-        llm_fallback_reason = llm_init_error
-        if target_device != "CPU":
-            logger.warning("Attempting fallback compilation to Intel CPU (OpenVINO accelerated)...")
-            try:
-                llm_pipeline = PipelineClass(model_path, "CPU")
-                llm_max_context = max_ctx
-                llm_is_vlm = vlm
-                active_llm_device = "CPU"
-                current_llm_repo = target_repo
-                llm_init_error = None
-                logger.info(f"[✓] LLM pipeline [{target_repo}] compiled on CPU fallback.")
-                return
-            except Exception as ce:
-                logger.error(f"CPU fallback failed: {ce}")
-                llm_init_error = f"CPU fallback failed: {ce}"
 
 
 def load_embed_model(device: str = "NPU", repo_id: str = None):
@@ -387,109 +240,126 @@ def load_embed_model(device: str = "NPU", repo_id: str = None):
         embed_init_error = f"CPU fallback failed: {ce}"
 
 
-def _update_active_model_metadata():
-    """Refresh active_models_metadata to reflect the currently loaded LLM repo."""
-    model_short_name = current_llm_repo.split("/")[-1]
-    is_phi = "phi" in model_short_name.lower()
-    is_medium = "medium" in model_short_name.lower()
-    primary_model_tag = f"OpenVINO-{model_short_name}"
 
-    entry = {
-        "name": primary_model_tag,
-        "model": primary_model_tag,
-        "details": {
-            "family": "phi" if is_phi else "llama",
-            "parameter_size": "14B" if is_medium else ("3.8B" if is_phi else "3B"),
-            "quantization_level": "INT4",
-            "format": "openvino"
-        }
-    }
-    active_models_metadata[primary_model_tag] = entry
-    # Backward-compat aliases so existing callers keep working
-    for _alias in ["llama3.2:latest", "llama3.2:3b", "llama3.2", "phi3.5:latest", "phi3.5"]:
-        active_models_metadata[_alias] = entry
-    active_models_metadata[model_short_name] = entry
-    active_models_metadata[current_llm_repo] = entry
+# ------------------------------------------------------------------------------
+# llama.cpp chat model
+# ------------------------------------------------------------------------------
+def load_chat_model(repo_id: str) -> None:
+    """Download (if needed) and start llama-server with this model. Sets llm_init_error on failure."""
+    global current_llm_repo, llm_init_error
+    try:
+        path = llama_chat.ensure_gguf(repo_id)
+    except Exception as e:
+        llm_init_error = f"Download error for {repo_id}: {e}"
+        logger.error(f"[chat] {llm_init_error}")
+        raise
+    ctx = llama_chat.context_for(repo_id)
+    try:
+        llama.start(repo_id, path, ctx)
+    except Exception as e:
+        llm_init_error = str(e)
+        logger.error(f"[chat] {llm_init_error}")
+        raise
+    current_llm_repo = repo_id
+    llm_init_error = None
+
+
+def _update_active_model_metadata():
+    """Refresh active_models_metadata to reflect the current chat model."""
+    for k in [k for k, v in active_models_metadata.items() if v.get("details", {}).get("format") == "gguf"]:
+        del active_models_metadata[k]
+    short = current_llm_repo.split("/")[-1]
+    entry = {"name": short, "model": short,
+             "details": {"family": "llama.cpp", "quantization_level": llama_chat._split_id(current_llm_repo)[1],
+                         "format": "gguf"}}
+    for alias in (short, current_llm_repo):
+        active_models_metadata[alias] = entry
+
+
+def _set_embed_metadata():
+    embed_short = current_embed_repo.split("/")[-1]
+    entry = {"name": embed_short, "model": embed_short,
+             "details": {"family": "bert", "parameter_size": "base" if "base" in embed_short.lower() else "small",
+                         "format": "openvino"}}
+    for alias in [embed_short, "nomic-embed-text", "bge-small-en-v1.5", "bge-base-en-v1.5", current_embed_repo]:
+        active_models_metadata[alias] = entry
+
+
+def _watchdog():
+    """Restart llama-server if it dies outside a switch or reload (e.g. killed for using too much memory)."""
+    global llm_init_error
+    while True:
+        time.sleep(10)
+        p = llama.proc
+        if p is None or p.poll() is None or model_switch_status["state"] == "loading":
+            continue
+        if not llm_lock.acquire(blocking=False):
+            continue
+        try:
+            if llama.proc is p and p.poll() is not None:
+                why = f"llama-server stopped unexpectedly (exit code {p.returncode}): {llama.last_error()}"
+                logger.error(f"[watchdog] {why}. Restarting {current_llm_repo}...")
+                model_switch_status.update(state="loading", model=current_llm_repo, error=None)
+                try:
+                    load_chat_model(current_llm_repo)
+                    model_switch_status["state"] = "ready"
+                except Exception as e:
+                    llama.proc = None   # give up until the next switch / reload
+                    model_switch_status.update(state="error", error=f"{why}. Restart failed: {e}")
+        finally:
+            llm_lock.release()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Initializing K13 OpenVINO Intel AI Server...")
-    llm_dev, embed_dev = check_inference_devices()
+    logger.info("Starting the K13 AI server: OpenVINO embeddings (NPU) + llama.cpp chat (GPU)...")
+    _, embed_dev = check_inference_devices()
 
-    # 1. Load embedding model FIRST on NPU (takes ~3s, unblocks RSS pipeline immediately)
+    # 1. Embeddings first (a few seconds), so the RSS sync is unblocked right away
     try:
-        load_embed_model(embed_dev)
+        await asyncio.to_thread(load_embed_model, embed_dev)
     except Exception as e:
         logger.error(f"Error loading embedding model: {e}")
+    if active_embed_device != "NPU":
+        logger.warning(f"⚠️  Embeddings running on [{active_embed_device}], not the NPU. Check /dev/accel/accel0 "
+                       f"(group 'render') and the Intel NPU driver. Embed error: {embed_init_error}")
+    _set_embed_metadata()
 
-    # 2. Load LLM pipeline on GPU / CPU fallback (takes ~3s on CPU)
-    try:
-        load_llm_pipeline(llm_dev)
-    except Exception as e:
-        logger.error(f"Error loading LLM: {e}")
-
-    # --- Device mismatch sanity check ---
-    if active_llm_device not in ("GPU", llm_dev):
-        logger.warning(
-            f"\u26a0\ufe0f  LLM is running on [{active_llm_device}], NOT [{llm_dev}] as configured! "
-            f"GPU compilation likely failed. Check that your user is in the 'render' group and the Intel GPU driver is installed (ls -l /dev/dri). "
-            f"LLM error: {llm_init_error}"
-        )
-    else:
-        logger.info(f"[\u2713] LLM device confirmed: {active_llm_device}")
-
-    if active_embed_device not in ("NPU", embed_dev):
-        logger.warning(
-            f"\u26a0\ufe0f  Embeddings running on [{active_embed_device}], NOT [{embed_dev}] as configured! "
-            f"NPU compilation likely failed. Check /dev/accel/accel0 (group 'render') and the Intel NPU driver. "
-            f"Embed error: {embed_init_error}"
-        )
-    else:
-        logger.info(f"[\u2713] Embed device confirmed: {active_embed_device}")
-
-    _update_active_model_metadata()
-
-    embed_short = current_embed_repo.split("/")[-1]
-    _embed_entry = {
-        "name": embed_short,
-        "model": embed_short,
-        "details": {
-            "family": "bert",
-            "parameter_size": "base" if "base" in embed_short.lower() else "small",
-            "format": "openvino"
-        }
-    }
-    active_models_metadata[embed_short] = _embed_entry
-    # Backward-compat aliases
-    active_models_metadata["nomic-embed-text"] = _embed_entry
-    active_models_metadata["bge-small-en-v1.5"] = _embed_entry
-    active_models_metadata["bge-base-en-v1.5"] = _embed_entry
-    active_models_metadata[current_embed_repo] = _embed_entry
+    # 2. Chat model in the background: the first start downloads the GGUF, and the API should answer meanwhile
+    def _start_chat():
+        model_switch_status.update(state="loading", model=DEFAULT_LLM_REPO, error=None)
+        with llm_lock:
+            try:
+                load_chat_model(DEFAULT_LLM_REPO)
+                model_switch_status["state"] = "ready"
+            except Exception as e:
+                model_switch_status.update(state="error", error=str(e))
+            _update_active_model_metadata()
+    threading.Thread(target=_start_chat, daemon=True).start()
+    threading.Thread(target=_watchdog, daemon=True).start()
     yield
-    logger.info("Shutting down OpenVINO Intel AI Server...")
+    logger.info("Shutting down: stopping llama-server...")
+    llama.stop()
 
-app = FastAPI(
-    title="K13 OpenVINO NPU Inference Server",
-    version="1.0.0",
-    lifespan=lifespan
-)
+
+app = FastAPI(title="K13 AI server (OpenVINO NPU embeddings + llama.cpp chat)", version="2.0.0", lifespan=lifespan)
+
 
 # ------------------------------------------------------------------------------
-# Pydantic Schemas for Ollama & OpenAI compatibility
+# Schemas
 # ------------------------------------------------------------------------------
 class OllamaChatMessage(BaseModel):
     role: str
     content: str
 
 class OllamaChatRequest(BaseModel):
-    model: str = "llama3.2:latest"
+    model: str = ""
     messages: List[OllamaChatMessage]
     stream: Optional[bool] = False
     options: Optional[Dict[str, Any]] = None
 
 class OllamaGenerateRequest(BaseModel):
-    model: str = "llama3.2:latest"
+    model: str = ""
     prompt: str
     system: Optional[str] = None
     stream: Optional[bool] = False
@@ -500,101 +370,27 @@ class OllamaEmbedRequest(BaseModel):
     prompt: Optional[str] = None
     input: Optional[Union[str, List[str]]] = None
 
-class OpenAIChatCompletionRequest(BaseModel):
-    model: str = "llama3.2:latest"
-    messages: List[Dict[str, str]]
-    stream: Optional[bool] = False
-    temperature: Optional[float] = 0.7
-    max_tokens: Optional[int] = 1024
-
 class OpenAIEmbeddingRequest(BaseModel):
     model: str = "nomic-embed-text"
     input: Union[str, List[str]]
 
 class SwitchModelRequest(BaseModel):
-    model: str = Field(..., description="Hugging Face repo ID of the OpenVINO LLM model to switch to.")
+    model: str = Field(..., description="GGUF model: '<hf-repo>:<quant>', e.g. 'Qwen/Qwen3-8B-GGUF:Q4_K_M'.")
 
 class SwitchEmbedModelRequest(BaseModel):
     model: str = Field(..., description="Hugging Face repo ID of the embedding model to switch to, e.g. 'BAAI/bge-base-en-v1.5'")
 
+class CountTokensRequest(BaseModel):
+    messages: List[OllamaChatMessage]
+
+
 # ------------------------------------------------------------------------------
-# Helper Utilities
+# Helpers
 # ------------------------------------------------------------------------------
 def compute_embedding(text: str) -> List[float]:
     """Blocking NPU/CPU embedding. Call via asyncio.to_thread() from async handlers."""
     with embed_lock:
         return _compute_embedding(text)
-
-
-def locked_generate(prompt, gen_config, streamer=None):
-    """Blocking LLM generation on the GPU, serialized by llm_lock.
-
-    Without a streamer this returns the generated text (str). With a streamer it returns the
-    pipeline's result object (used for perf_metrics). A VLMPipeline gets the same text-only call.
-
-    The prompt is ALWAYS already chat-formatted (format_chat_prompt), so the pipeline
-    must not apply the chat template a second time. OpenVINO GenAI's GenerationConfig.apply_chat_template
-    defaults to True, and LLMPipeline (Phi, Qwen, Llama, ...) then wraps the whole formatted prompt as one
-    more user turn: '<|user|><|system|>...<|end|><|user|>...<|end|><|assistant|><|end|><|assistant|>'.
-    The model sees an empty, already-closed answer and nested turns, and small models such as Phi-4 Mini
-    answer with garbage ('0-0-10-0w-...', 'and and and'), worst on long RAG prompts.
-    """
-    try:
-        gen_config.apply_chat_template = False
-    except Exception:
-        pass
-    with llm_lock:
-        if llm_is_vlm:
-            kwargs = {"generation_config": gen_config}
-            if streamer is not None:
-                kwargs["streamer"] = streamer
-            result = llm_pipeline.generate(prompt, **kwargs)
-            if streamer is not None:
-                return result
-            texts = getattr(result, "texts", None)
-            return texts[0] if texts else str(result)
-        if streamer is None:
-            return llm_pipeline.generate(prompt, gen_config)
-        return llm_pipeline.generate(prompt, gen_config, streamer)
-
-
-def build_gen_stats(result, prompt, out_text, t0, t_first, t_end):
-    """Ollama-style token/timing stats. Prefers OpenVINO perf_metrics, falls back
-    to tokenizer counts and wall-clock time. Durations are in nanoseconds."""
-    total_s = max(t_end - t0, 1e-9)
-    ttft_s = (t_first - t0) if t_first else total_s
-    n_in = n_out = None
-    exact = False
-    try:
-        pm = getattr(result, "perf_metrics", None)
-        if pm is not None:
-            n_in = int(pm.get_num_input_tokens())
-            n_out = int(pm.get_num_generated_tokens())
-            ttft_ms = float(pm.get_ttft().mean)
-            if ttft_ms > 0:
-                ttft_s = ttft_ms / 1000.0
-            exact = True
-    except Exception:
-        n_in = n_out = None
-    if n_in is None or n_out is None:
-        try:
-            n_in = len(llm_tokenizer(prompt)["input_ids"])
-            n_out = len(llm_tokenizer(out_text, add_special_tokens=False)["input_ids"])
-        except Exception:
-            n_in = int(len(prompt) / 3.5)
-            n_out = int(len(out_text) / 3.5)
-    eval_s = max(total_s - ttft_s, 1e-9)
-    return {
-        "prompt_eval_count": n_in,
-        "eval_count": n_out,
-        "prompt_eval_duration": int(ttft_s * 1e9),
-        "eval_duration": int(eval_s * 1e9),
-        "total_duration": int(total_s * 1e9),
-        "done_reason": "length" if n_out >= MAX_NEW_TOKENS else "stop",
-        "metrics_exact": exact,
-        "device": active_llm_device,
-    }
-
 
 def _compute_embedding(text: str) -> List[float]:
     global embed_model, embed_tokenizer, active_embed_device, embed_init_error
@@ -661,70 +457,148 @@ def _compute_embedding(text: str) -> List[float]:
             norm_embeddings = torch.nn.functional.normalize(embeddings, p=2, dim=1)
             return norm_embeddings[0].tolist()
 
-
-def count_tokens(text: str) -> int:
-    if llm_tokenizer is not None:
-        try:
-            return len(llm_tokenizer(text, add_special_tokens=False)["input_ids"])
-        except Exception:
-            pass
-    return int(len(text) / 3.5) + 1
-
-
-def answer_token_limit(n_prompt: int) -> int:
-    """max_new_tokens for this prompt: MAX_NEW_TOKENS, but never past llm_max_context (Phi's 4096-token switch,
-    Gemma 4 E4B's measured memory limit)."""
-    if llm_max_context:
-        if n_prompt >= llm_max_context - 16:
-            raise HTTPException(status_code=400, detail=(
-                f"The prompt is {n_prompt:,} tokens, but {current_llm_repo} only works up to {llm_max_context:,} tokens "
-                "(prompt + answer) on this machine. Lower the Prompt Token Allowance or pick another model."))
-        return max(1, min(MAX_NEW_TOKENS, llm_max_context - n_prompt - 8))
-    return MAX_NEW_TOKENS
-
-
-def fit_chat_prompt(messages: List[Dict[str, str]]):
-    """Chat-format the messages. The prompt is sent as it is: its size is set by the portal's Prompt Token
-    Allowance slider, not by the server. Returns (prompt, n_tokens, trimmed=False)."""
-    prompt = format_chat_prompt(messages)
-    return prompt, count_tokens(prompt), False
+def ensure_llm():
+    if model_switch_status["state"] == "loading":
+        raise HTTPException(status_code=503, detail=f"Loading chat model {model_switch_status['model']}...")
+    if not llama.alive():
+        raise HTTPException(status_code=503, detail=f"Chat model is not running: {llm_init_error or 'llama-server stopped'}")
 
 
 def format_chat_prompt(messages: List[Dict[str, str]]) -> str:
-    """Format chat messages according to model chat template or standard fallback."""
-    if llm_tokenizer is not None and getattr(llm_tokenizer, "chat_template", None):
-        try:
-            # enable_thinking=False makes Qwen3-style templates pre-close the <think> block so the
-            # model answers directly; templates that don't use the flag simply ignore it.
-            return llm_tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True, enable_thinking=LLM_THINKING
-            )
-        except Exception as e:
-            logger.warning(f"Error applying tokenizer chat_template: {e}")
+    """The prompt exactly as llama-server will see it, from the model's own chat template."""
+    return llama.format_prompt(messages)
 
-    # Fallback chat format
-    prompt = ""
-    for msg in messages:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        prompt += f"<|{role}|>\n{content}<|end|>\n"
-    prompt += "<|assistant|>\n"
-    return prompt
+
+def answer_token_limit(n_prompt: int) -> int:
+    """max_new_tokens for this prompt: MAX_NEW_TOKENS, but never past the context llama-server was started with."""
+    ctx = llm_max_context()
+    if ctx:
+        if n_prompt >= ctx - 16:
+            raise HTTPException(status_code=400, detail=(
+                f"The prompt is {n_prompt:,} tokens, but {current_llm_repo} runs with a {ctx:,}-token context "
+                "(prompt + answer) on this machine. Lower the Prompt Token Allowance or pick another model."))
+        return max(1, min(MAX_NEW_TOKENS, ctx - n_prompt - 8))
+    return MAX_NEW_TOKENS
+
+
+def prepare(messages: List[Dict[str, str]]):
+    """(prompt, n_prompt_tokens, n_new). Blocking: call through asyncio.to_thread."""
+    ensure_llm()
+    try:
+        prompt = format_chat_prompt(messages)
+        n_prompt = llama.count_tokens(prompt)
+    except requests.RequestException as e:
+        raise HTTPException(status_code=503, detail=f"llama-server did not answer: {e}")
+    return prompt, n_prompt, answer_token_limit(n_prompt)
+
+
+def build_gen_stats(final: dict, n_prompt: int, n_new: int, out_text: str, t0: float, t_first, t_end: float):
+    """Ollama-style token/timing stats from llama-server's final chunk. Durations are in nanoseconds."""
+    timings = final.get("timings") or {}
+    total_s = max(t_end - t0, 1e-9)
+    n_out = final.get("tokens_predicted", timings.get("predicted_n"))
+    exact = n_out is not None
+    if n_out is None:
+        n_out = int(len(out_text) / 3.5)
+    ttft_s = (timings["prompt_ms"] / 1000.0) if timings.get("prompt_ms") else ((t_first - t0) if t_first else total_s)
+    eval_s = (timings["predicted_ms"] / 1000.0) if timings.get("predicted_ms") else max(total_s - ttft_s, 1e-9)
+    limited = final.get("stop_type") == "limit" or n_out >= n_new
+    return {
+        "prompt_eval_count": n_prompt,
+        "prompt_eval_new": timings.get("prompt_n"),   # tokens not served from llama-server's prompt cache
+        "eval_count": n_out,
+        "prompt_eval_duration": int(ttft_s * 1e9),
+        "eval_duration": int(eval_s * 1e9),
+        "total_duration": int(total_s * 1e9),
+        "done_reason": "length" if limited else "stop",
+        "metrics_exact": exact,
+        "device": llama.device,
+    }
+
+
+def run_generation(prompt: str, n_prompt: int, n_new: int, on_text, cancelled: threading.Event) -> dict:
+    """Stream one answer from llama-server, calling on_text(piece) for visible text. Returns the stats dict."""
+    t0, first = time.time(), [None]
+    parts, final = [], {}
+    think = ThinkFilter(enabled=not LLM_THINKING)
+
+    def emit(text):
+        if text:
+            if first[0] is None:
+                first[0] = time.time()
+            parts.append(text)
+            on_text(text)
+
+    for chunk in llama.completion_stream(prompt, n_new, cancelled.is_set):
+        emit(think.feed(chunk.get("content") or ""))
+        if chunk.get("stop"):
+            final = chunk
+    emit(think.flush())
+    t_end = time.time()
+    out = "".join(parts)
+    logger.info(f"[answer] {current_llm_repo}: prompt {n_prompt:,} tokens, answer limit {n_new:,}, "
+                f"{len(out):,} chars in {t_end - t0:.1f}s: {out[:120]!r}")
+    return {**build_gen_stats(final, n_prompt, n_new, out, t0, first[0], t_end),
+            "prompt_trimmed": False, "prompt_tokens_capped": n_prompt}
+
+
+def stream_answer(model: str, prompt: str, n_prompt: int, n_new: int, key: str):
+    """NDJSON stream in Ollama's format; key is 'message' (/api/chat) or 'response' (/api/generate)."""
+    def piece(text, done, extra=None):
+        body = {"model": model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        body[key] = {"role": "assistant", "content": text} if key == "message" else text
+        return json.dumps({**body, "done": done, **(extra or {})}) + "\n"
+
+    async def gen():
+        q: "queue.Queue" = queue.Queue()
+        cancelled = threading.Event()
+
+        def work():
+            try:
+                q.put({"__stats__": run_generation(prompt, n_prompt, n_new, q.put, cancelled)})
+            except Exception as ex:
+                logger.error(f"Inference error during stream: {ex}")
+                q.put({"__stats__": {"error": f"Inference error: {ex}", "prompt_trimmed": False}})
+            finally:
+                q.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+        stats = {}
+        try:
+            while True:
+                item = await asyncio.to_thread(q.get)
+                if item is None:
+                    yield piece("", True, stats)
+                    break
+                if isinstance(item, dict):
+                    stats = item["__stats__"]
+                    continue
+                yield piece(item, False)
+        finally:
+            cancelled.set()   # client went away: closing the connection stops llama-server
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
+
+
+def answer_once(prompt: str, n_prompt: int, n_new: int):
+    parts = []
+    stats = run_generation(prompt, n_prompt, n_new, parts.append, threading.Event())
+    return "".join(parts), stats
+
 
 # ------------------------------------------------------------------------------
-# Ollama-Compatible Endpoints (/api/*)
+# Ollama-compatible endpoints (/api/*)
 # ------------------------------------------------------------------------------
 @app.get("/api/tags")
 @app.get("/api/models")
 async def get_tags():
-    """Lists available models in Ollama API format."""
-    return {
-        "models": list(active_models_metadata.values())
-    }
+    return {"models": list({id(v): v for v in active_models_metadata.values()}.values())}
+
 
 @app.get("/api/version")
 async def get_version():
-    return {"version": "0.1.0-openvino"}
+    return {"version": "2.0.0-openvino-npu+llama.cpp"}
+
 
 _device_info_cache = None
 _device_info_lock = threading.Lock()
@@ -750,78 +624,70 @@ def get_device_info():
         return _device_info_cache
 
 
+
 @app.get("/")
 @app.get("/healthz")
 async def health():
-    is_healthy = (llm_pipeline is not None) and (embed_model is not None)
-    status_str = "healthy" if is_healthy else ("degraded" if (llm_pipeline is not None or embed_model is not None) else "unhealthy")
-    
-    # Device discovery creates an ov.Core() and queries every device, which can take several seconds
-    # (and used to freeze the event loop). Do it once, off the loop, then serve it from cache.
+    chat_ok = llama.alive()
+    is_healthy = chat_ok and embed_model is not None
+    status_str = "healthy" if is_healthy else ("degraded" if (chat_ok or embed_model is not None) else "unhealthy")
     detected_devices, device_details = await asyncio.to_thread(get_device_info)
-
+    details = dict(device_details)
+    if llama.device_name:
+        details["llama.cpp"] = f"{llama.device_name} ({llama.backend or '?'})"
     return {
         "status": status_str,
-        "llm_hardware": active_llm_device,
+        "llm_hardware": llama.device if chat_ok else "Unknown",
         "embed_hardware": active_embed_device,
-        "llm_loaded": llm_pipeline is not None,
+        "llm_loaded": chat_ok,
         "embed_loaded": embed_model is not None,
         "available_devices": detected_devices,
-        "device_details": device_details,
+        "device_details": details,
         "llm_error": llm_init_error,
         "embed_error": embed_init_error,
-        "llm_fallback_reason": llm_fallback_reason,
+        "llm_fallback_reason": (f"only {llama.offload} layers on the GPU" if chat_ok and llama.device != "GPU" else None),
         "embed_fallback_reason": embed_fallback_reason,
-        "llm_pipeline": "VLMPipeline" if llm_is_vlm else "LLMPipeline",
+        "llm_engine": "llama.cpp",
+        "llm_pipeline": f"llama.cpp {llama.backend or ''}".strip(),
+        "llm_backend": llama.backend,
+        "llm_device_name": llama.device_name,
+        "llm_gpu_layers": llama.offload,
         "process_rss_mb": process_rss_mb(),
-        "llm_max_context": llm_max_context,
+        "llama_rss_mb": child_rss_mb(llama.proc.pid) if chat_ok else None,
+        "llm_max_context": llm_max_context(),
         "max_new_tokens": MAX_NEW_TOKENS,
         "current_model": current_llm_repo,
         "model_switch": model_switch_status,
-        "models": list(active_models_metadata.keys())
+        "models": list(active_models_metadata.keys()),
     }
+
 
 @app.get("/api/diag")
 def diag():
-    """Runs a short generation and reports measured throughput; ~1-3 tok/s on an 8B model means CPU."""
-    if not llm_pipeline:
-        raise HTTPException(status_code=503, detail=f"LLM not ready: {llm_init_error}")
-    import openvino_genai as ov_genai
-    gen_config = ov_genai.GenerationConfig()
-    gen_config.max_new_tokens = 400
-    start = time.time()
-    output = locked_generate(format_chat_prompt([{"role": "user", "content": "Count from 1 to 40."}]), gen_config)
-    elapsed = time.time() - start
+    """Runs a short generation and reports llama-server's measured speed."""
+    prompt, n_prompt, _ = prepare([{"role": "user", "content": "Count from 1 to 40."}])
+    text, stats = answer_once(prompt, n_prompt, 200)
+    eval_s = stats["eval_duration"] / 1e9
     return {
-        "llm_hardware": active_llm_device,
+        "llm_hardware": llama.device,
         "model": current_llm_repo,
-        "elapsed_sec": round(elapsed, 2),
-        "approx_tokens_per_sec": round(400 / elapsed, 2) if elapsed > 0 else None,
-        "output_preview": output[:100],
+        "elapsed_sec": round(stats["total_duration"] / 1e9, 2),
+        "tokens_per_sec": round(stats["eval_count"] / eval_s, 2) if eval_s > 0 else None,
+        "output_preview": text[:100],
     }
 
 
-@app.post("/api/reload")
-@app.get("/api/reload")
-async def reload_models():
-    """Reload the CURRENT LLM and embedding model. Also the way to give back memory held by the
-    pipelines (KV cache blocks, compile buffers): the old pipeline is released before the new one
-    loads, so the two are never in memory together."""
-    await asyncio.to_thread(_reload_current_models)
-    return await health()
-
-
 def _reload_current_models():
-    global llm_pipeline, embed_model
-    llm_dev, embed_dev = check_inference_devices()
-    with llm_lock:                       # waits for a running generation to finish
-        repo = current_llm_repo
-        llm_pipeline = None
-        release_memory()
+    """Restart llama-server with the current model (frees its KV cache) and reload the embedding model."""
+    global embed_model
+    with llm_lock:
+        model_switch_status.update(state="loading", model=current_llm_repo, error=None)
         try:
-            load_llm_pipeline(llm_dev, repo_id=repo)
+            load_chat_model(current_llm_repo)
+            model_switch_status["state"] = "ready"
         except Exception as e:
-            logger.error(f"Manual reload LLM error: {e}")
+            model_switch_status.update(state="error", error=str(e))
+    _, embed_dev = check_inference_devices()
     with embed_lock:
         repo = current_embed_repo
         embed_model = None
@@ -834,10 +700,16 @@ def _reload_current_models():
     release_memory()
 
 
+@app.post("/api/reload")
+@app.get("/api/reload")
+async def reload_models():
+    await asyncio.to_thread(_reload_current_models)
+    return await health()
+
+
 @app.post("/api/free-memory")
 async def free_memory(reload_models: bool = False):
-    """Give unused memory back to the OS. reload_models=true also reloads both models,
-    which drops the LLM's KV cache (the biggest memory user after long RAG prompts)."""
+    """Give unused memory back to the OS. reload_models=true also restarts llama-server and reloads embeddings."""
     before = process_rss_mb()
     if reload_models:
         await asyncio.to_thread(_reload_current_models)
@@ -850,92 +722,63 @@ async def free_memory(reload_models: bool = False):
 
 @app.post("/api/switch-model")
 async def switch_model(req: SwitchModelRequest):
-    """Hot-swap the active LLM to any OpenVINO HF repo without restarting the service."""
-    global llm_pipeline, model_switch_status
-
-    requested_repo = req.model.strip()
-    if not requested_repo:
+    """Switch the chat model (restarts llama-server). The previous model is restored if the new one fails."""
+    requested = req.model.strip()
+    if not requested:
         raise HTTPException(status_code=400, detail="'model' field is required.")
-
     if model_switch_status["state"] == "loading":
-        return JSONResponse(
-            status_code=409,
-            content={
-                "status": "busy",
-                "message": "A model switch is already in progress.",
-                "model": model_switch_status["model"]
-            }
-        )
-
-    # Kick off the switch in a background thread so this request returns immediately
-    model_switch_status["state"] = "loading"
-    model_switch_status["model"] = requested_repo
-    model_switch_status["error"] = None
+        return JSONResponse(status_code=409, content={"status": "busy", "message": "A model switch is already in progress.",
+                                                      "model": model_switch_status["model"]})
+    model_switch_status.update(state="loading", model=requested, error=None)
 
     def _do_switch():
-        global llm_pipeline, model_switch_status
-        previous_repo = current_llm_repo
-
-        # 1. Download FIRST. A wrong repo name or a network error then leaves the current model running.
+        previous = current_llm_repo if llama.alive() else None
+        # 1. Download first: a wrong name or a network error leaves the current model running.
         try:
-            ensure_llm_downloaded(requested_repo)
-        except Exception as de:
-            model_switch_status["state"] = "error"
-            model_switch_status["error"] = f"Download error for {requested_repo}: {de}. The current model is still loaded."
+            llama_chat.ensure_gguf(requested)
+        except Exception as e:
+            model_switch_status.update(state="error", error=f"Download error for {requested}: {e}. The current model is still loaded.")
             logger.error(f"[switch-model] {model_switch_status['error']}")
             return
-
-        logger.info(f"[switch-model] Unloading current pipeline ({previous_repo})...")
-        with llm_lock:  # wait for a running generation, so the old model is really gone before the new one loads
-            llm_pipeline = None  # release reference so GPU memory can be reclaimed
-            release_memory()
-        import gc
-        time.sleep(1) # Give driver a moment to flush memory
-
-        llm_dev, _ = check_inference_devices()
-        load_llm_pipeline(device=llm_dev, repo_id=requested_repo)
-        _update_active_model_metadata()
-
-        # A GPU model that does not fit silently falls back to the (very slow) CPU. Treat that as a failure.
-        fell_back = llm_pipeline is not None and active_llm_device != llm_dev and not SWITCH_ALLOW_CPU
-        if fell_back:
-            failure = (f"{requested_repo} did not fit on the Intel {llm_dev} (it only ran on {active_llm_device}, "
-                       f"which is far too slow). Pick a smaller model, or set SWITCH_ALLOW_CPU=on to allow CPU.")
-            llm_pipeline = None
-
-        if llm_pipeline is not None:
-            model_switch_status["state"] = "ready"
-            logger.info(f"[switch-model] ✓ Switch complete → {requested_repo} on {active_llm_device}")
-        else:
-            failure = failure if fell_back else (llm_init_error or "Unknown error during model load.")
-            logger.error(f"[switch-model] ✗ Failed to load {requested_repo}: {failure}")
-            # 2. Roll back so the server is never left without an LLM
-            restored = False
-            if previous_repo and previous_repo != requested_repo:
-                logger.warning(f"[switch-model] Restoring previous model {previous_repo}...")
-                gc.collect()
-                load_llm_pipeline(device=llm_dev, repo_id=previous_repo)
-                _update_active_model_metadata()
-                restored = llm_pipeline is not None
-            model_switch_status["state"] = "error"
-            model_switch_status["error"] = failure + (f" Restored previous model {previous_repo}." if restored else "")
+        with llm_lock:
+            failure = None
+            try:
+                load_chat_model(requested)
+                if llama.device != "GPU" and not SWITCH_ALLOW_CPU:
+                    failure = (f"{requested} did not fit on the Intel GPU (layers on GPU: {llama.offload or '0'}), "
+                               "which makes it far too slow. Pick a smaller model, or set SWITCH_ALLOW_CPU=on.")
+            except Exception as e:
+                failure = str(e)
+            if failure is None:
+                model_switch_status["state"] = "ready"
+                logger.info(f"[switch-model] ✓ {requested} on {llama.device}, context {llama.ctx:,}")
+            else:
+                logger.error(f"[switch-model] ✗ {requested}: {failure}")
+                restored = False
+                if previous and previous != requested:
+                    logger.warning(f"[switch-model] Restoring previous model {previous}...")
+                    try:
+                        load_chat_model(previous)
+                        restored = True
+                    except Exception as e:
+                        logger.error(f"[switch-model] Restore failed: {e}")
+                model_switch_status.update(state="error", model=requested,
+                                           error=failure + (f" Restored previous model {previous}." if restored else ""))
+            _update_active_model_metadata()
 
     threading.Thread(target=_do_switch, daemon=True).start()
-    return {
-        "status": "loading",
-        "model": requested_repo,
-        "message": "Model switch started. Poll GET /api/switch-model/status for progress."
-    }
+    return {"status": "loading", "model": requested,
+            "message": "Model switch started. Poll GET /api/switch-model/status for progress."}
 
 
 @app.get("/api/switch-model/status")
 async def switch_model_status():
-    """Returns the current model switch progress and active model info."""
     return {
         "switch_status": model_switch_status,
         "current_model": current_llm_repo,
-        "llm_loaded": llm_pipeline is not None,
-        "llm_hardware": active_llm_device,
+        "llm_loaded": llama.alive(),
+        "llm_hardware": llama.device,
+        "llm_max_context": llm_max_context(),
     }
 
 
@@ -1024,19 +867,53 @@ async def ollama_embeddings(req: OllamaEmbedRequest):
     vec = await asyncio.to_thread(compute_embedding, query)
     return {"embedding": vec}
 
-class CountTokensRequest(BaseModel):
-    messages: List[OllamaChatMessage]
 
 
 @app.post("/api/count_tokens")
 async def api_count_tokens(req: CountTokensRequest):
-    """Exact prompt size in the loaded model's tokens (chat template included). The portal uses it to fit the
-    excerpts to the Prompt Token Allowance: its own character-based estimate is far off for URLs and numbers."""
+    """Exact prompt size in the chat model's own tokens (chat template included), from llama-server's tokenizer.
+    The portal uses it to fit the excerpts to the Prompt Token Allowance."""
+    if not llama.alive():
+        return {"tokens": None, "exact": False, "model": current_llm_repo}
     msgs = [{"role": m.role, "content": m.content} for m in req.messages]
-    prompt = await asyncio.to_thread(format_chat_prompt, msgs)
-    n = await asyncio.to_thread(count_tokens, prompt)
-    return {"tokens": n, "exact": llm_tokenizer is not None, "model": current_llm_repo}
+    try:
+        prompt = await asyncio.to_thread(format_chat_prompt, msgs)
+        n = await asyncio.to_thread(llama.count_tokens, prompt)
+    except requests.RequestException as e:
+        return {"tokens": None, "exact": False, "model": current_llm_repo, "error": str(e)}
+    return {"tokens": n, "exact": True, "model": current_llm_repo}
 
+
+@app.post("/api/chat")
+async def ollama_chat(req: OllamaChatRequest):
+    """Ollama-compatible chat, answered by llama-server."""
+    msgs = [{"role": m.role, "content": m.content} for m in req.messages]
+    prompt, n_prompt, n_new = await asyncio.to_thread(prepare, msgs)
+    if req.stream:
+        return stream_answer(req.model, prompt, n_prompt, n_new, "message")
+    text, stats = await asyncio.to_thread(answer_once, prompt, n_prompt, n_new)
+    return {"model": req.model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "message": {"role": "assistant", "content": text}, "done": True, **stats}
+
+
+@app.post("/api/generate")
+async def ollama_generate(req: OllamaGenerateRequest):
+    """Ollama-compatible single-prompt generation, answered by llama-server."""
+    msgs = ([{"role": "system", "content": req.system}] if req.system else []) + [{"role": "user", "content": req.prompt}]
+    prompt, n_prompt, n_new = await asyncio.to_thread(prepare, msgs)
+    if req.stream:
+        return stream_answer(req.model, prompt, n_prompt, n_new, "response")
+    text, stats = await asyncio.to_thread(answer_once, prompt, n_prompt, n_new)
+    return {"model": req.model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "response": text, "done": True, **stats}
+
+
+# ------------------------------------------------------------------------------
+# OpenAI-compatible endpoints (/v1/*)
+# ------------------------------------------------------------------------------
+@app.get("/v1/models")
+async def openai_models():
+    return {"object": "list", "data": [{"id": m, "object": "model", "owned_by": "k13"} for m in active_models_metadata]}
 
 @app.post("/api/embed")
 async def ollama_embed(req: OllamaEmbedRequest):
@@ -1047,201 +924,6 @@ async def ollama_embed(req: OllamaEmbedRequest):
     
     results = await asyncio.to_thread(lambda: [compute_embedding(t) for t in inputs])
     return {"embeddings": results}
-
-@app.post("/api/chat")
-async def ollama_chat(req: OllamaChatRequest):
-    """Ollama-compatible chat completion endpoint supporting streaming."""
-    if not llm_pipeline:
-        detail_msg = f"LLM pipeline is not ready: {llm_init_error}" if llm_init_error else "LLM pipeline is not ready."
-        raise HTTPException(status_code=503, detail=detail_msg)
-
-    msg_dicts = [{"role": m.role, "content": m.content} for m in req.messages]
-    formatted_prompt, n_prompt, prompt_trimmed = fit_chat_prompt(msg_dicts)
-    n_new = answer_token_limit(n_prompt)
-
-    if req.stream:
-        async def stream_generator():
-            token_queue = queue.Queue()
-            first_t = [None]
-            out_parts = []
-            final_stats = {}
-            cancelled = threading.Event()
-
-            def streamer(chunk: str) -> bool:
-                # Filter out null bytes and control-character artifacts that
-                # openvino_genai emits when the model hits its KV-cache limit
-                # or generates EOS/pad tokens. These decode as 0x00, \x01 etc.
-                if chunk and not any(ord(c) < 9 for c in chunk):
-                    if first_t[0] is None:
-                        first_t[0] = time.time()
-                    out_parts.append(chunk)
-                    token_queue.put(chunk)
-                # True tells OpenVINO GenAI to stop: the client went away (browser closed, portal rerun),
-                # so do not keep the GPU busy and the KV cache full generating text nobody reads.
-                return cancelled.is_set()
-
-            def run_inference():
-                try:
-                    import openvino_genai as ov_genai
-                    gen_config = ov_genai.GenerationConfig()
-                    gen_config.max_new_tokens = n_new
-                    t0 = time.time()
-                    result = locked_generate(formatted_prompt, gen_config, streamer)
-                    t_end = time.time()
-                    _out = "".join(out_parts)
-                    logger.info(f"[answer] {current_llm_repo}: prompt {n_prompt:,} tokens, answer limit {n_new:,}, "
-                                f"{len(_out):,} chars in {t_end - t0:.1f}s: {_out[:120]!r}")
-                    token_queue.put({"__stats__": {**build_gen_stats(result, formatted_prompt, "".join(out_parts), t0, first_t[0], t_end),
-                                                   "prompt_trimmed": prompt_trimmed, "prompt_tokens_capped": n_prompt}})
-                except Exception as ex:
-                    logger.error(f"Inference error during stream: {ex}")
-                    token_queue.put({"__stats__": {"error": f"Inference error: {ex}", "prompt_trimmed": prompt_trimmed}})
-                finally:
-                    token_queue.put(None)
-
-            threading.Thread(target=run_inference, daemon=True).start()
-            try:
-                while True:
-                    token = await asyncio.to_thread(token_queue.get)
-                    if isinstance(token, dict) and "__stats__" in token:
-                        final_stats = token["__stats__"]
-                        continue
-                    if token is None:
-                        # Final done message
-                        yield json.dumps({
-                            "model": req.model,
-                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            "message": {"role": "assistant", "content": ""},
-                            "done": True,
-                            **final_stats
-                        }) + "\n"
-                        break
-                
-                    yield json.dumps({
-                        "model": req.model,
-                        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "message": {"role": "assistant", "content": token},
-                        "done": False
-                    }) + "\n"
-            finally:
-                cancelled.set()
-
-        return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
-    else:
-        import openvino_genai as ov_genai
-        gen_config = ov_genai.GenerationConfig()
-        gen_config.max_new_tokens = n_new
-        output = await asyncio.to_thread(locked_generate, formatted_prompt, gen_config)
-        return {
-            "model": req.model,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "message": {"role": "assistant", "content": output},
-            "done": True
-        }
-
-@app.post("/api/generate")
-async def ollama_generate(req: OllamaGenerateRequest):
-    """Ollama-compatible completion generation endpoint."""
-    if not llm_pipeline:
-        detail_msg = f"LLM pipeline is not ready: {llm_init_error}" if llm_init_error else "LLM pipeline is not ready."
-        raise HTTPException(status_code=503, detail=detail_msg)
-
-    msgs = []
-    if req.system:
-        msgs.append({"role": "system", "content": req.system})
-    msgs.append({"role": "user", "content": req.prompt})
-    prompt, n_prompt, prompt_trimmed = fit_chat_prompt(msgs)
-    n_new = answer_token_limit(n_prompt)
-
-    if req.stream:
-        async def stream_generator():
-            token_queue = queue.Queue()
-            first_t = [None]
-            out_parts = []
-            final_stats = {}
-            cancelled = threading.Event()
-
-            def streamer(chunk: str) -> bool:
-                # Filter out null bytes and control-character artifacts that
-                # openvino_genai emits when the model hits its KV-cache limit
-                # or generates EOS/pad tokens. These decode as 0x00, \x01 etc.
-                if chunk and not any(ord(c) < 9 for c in chunk):
-                    if first_t[0] is None:
-                        first_t[0] = time.time()
-                    out_parts.append(chunk)
-                    token_queue.put(chunk)
-                # True tells OpenVINO GenAI to stop: the client went away (browser closed, portal rerun),
-                # so do not keep the GPU busy and the KV cache full generating text nobody reads.
-                return cancelled.is_set()
-
-            def run_inference():
-                try:
-                    import openvino_genai as ov_genai
-                    gen_config = ov_genai.GenerationConfig()
-                    gen_config.max_new_tokens = n_new
-                    t0 = time.time()
-                    result = locked_generate(prompt, gen_config, streamer)
-                    t_end = time.time()
-                    _out = "".join(out_parts)
-                    logger.info(f"[answer] {current_llm_repo}: prompt {n_prompt:,} tokens, answer limit {n_new:,}, "
-                                f"{len(_out):,} chars in {t_end - t0:.1f}s: {_out[:120]!r}")
-                    token_queue.put({"__stats__": {**build_gen_stats(result, prompt, "".join(out_parts), t0, first_t[0], t_end),
-                                                   "prompt_trimmed": prompt_trimmed, "prompt_tokens_capped": n_prompt}})
-                except Exception as ex:
-                    logger.error(f"Inference error during stream: {ex}")
-                    token_queue.put({"__stats__": {"error": f"Inference error: {ex}", "prompt_trimmed": prompt_trimmed}})
-                finally:
-                    token_queue.put(None)
-
-            threading.Thread(target=run_inference, daemon=True).start()
-            try:
-                while True:
-                    token = await asyncio.to_thread(token_queue.get)
-                    if isinstance(token, dict) and "__stats__" in token:
-                        final_stats = token["__stats__"]
-                        continue
-                    if token is None:
-                        yield json.dumps({
-                            "model": req.model,
-                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            "response": "",
-                            "done": True,
-                            **final_stats
-                        }) + "\n"
-                        break
-                
-                    yield json.dumps({
-                        "model": req.model,
-                        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "response": token,
-                        "done": False
-                    }) + "\n"
-            finally:
-                cancelled.set()
-
-        return StreamingResponse(stream_generator(), media_type="application/x-ndjson")
-    else:
-        import openvino_genai as ov_genai
-        gen_config = ov_genai.GenerationConfig()
-        gen_config.max_new_tokens = n_new
-        output = await asyncio.to_thread(locked_generate, prompt, gen_config)
-        return {
-            "model": req.model,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "response": output,
-            "done": True
-        }
-
-# ------------------------------------------------------------------------------
-# OpenAI-Compatible Endpoints (/v1/*)
-# ------------------------------------------------------------------------------
-@app.get("/v1/models")
-async def openai_models():
-    data = [
-        {"id": m, "object": "model", "owned_by": "openvino"}
-        for m in active_models_metadata.keys()
-    ]
-    return {"object": "list", "data": data}
 
 @app.post("/v1/embeddings")
 async def openai_embeddings(req: OpenAIEmbeddingRequest):
@@ -1261,9 +943,10 @@ async def openai_embeddings(req: OpenAIEmbeddingRequest):
         "usage": {"prompt_tokens": 0, "total_tokens": 0}
     }
 
+
 if __name__ == "__main__":
     import uvicorn
     host = os.getenv("SERVER_HOST", "127.0.0.1")
     port = int(os.getenv("SERVER_PORT", "11434"))
-    logger.info(f"Starting OpenVINO NPU Server on {host}:{port}...")
+    logger.info(f"Starting the K13 AI server on {host}:{port}...")
     uvicorn.run(app, host=host, port=port, log_level="info")

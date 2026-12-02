@@ -113,7 +113,7 @@ top_nav()
 # Environment Configuration & Defaults
 # ==============================================================================
 # Native services on this server (scripts/run-web.sh exports these URLs)
-DEFAULT_OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")   # OpenVINO server (LLM + embeddings)
+DEFAULT_OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")   # K13 AI server (llama.cpp chat + OpenVINO embeddings)
 DEFAULT_QDRANT_HOST = os.getenv("QDRANT_URL", "http://127.0.0.1:6333")
 DEFAULT_COLLECTION = os.getenv("QDRANT_COLLECTION", "rss_articles")
 # Retrieval limits. The whole prompt sent to the LLM (system prompt + question + retrieved excerpts) is capped to
@@ -277,7 +277,7 @@ def fit_prompt(system_prompt: str, question: str, docs, metas, budget_tokens: in
 
 
 def count_prompt_tokens(api: str, system_prompt: str, user_prompt: str):
-    """Exact token count of the chat-formatted prompt from the OpenVINO server, or None if it can't tell."""
+    """Exact token count of the chat-formatted prompt (llama-server's tokenizer, via the K13 server), or None if it can't tell."""
     try:
         r = requests.post(f"{api}/api/count_tokens", timeout=20, json={"messages": [
             {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]})
@@ -446,7 +446,7 @@ def html_download_button(question, answer, sources, stats, key):
     st.download_button("💾 Save as HTML", data=answer_to_html(question, answer, sources, stats).encode("utf-8"),
                        file_name=f"report_{datetime.now():%Y%m%d_%H%M}.html", mime="text/html", key=key)
 
-DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "OpenVINO/gemma-4-E4B-it-int4-ov")
+DEFAULT_LLM_MODEL = os.getenv("DEFAULT_MODEL", "Qwen/Qwen3-8B-GGUF:Q4_K_M")
 DEFAULT_EMBED_MODEL = "BAAI/bge-base-en-v1.5"
 _esc = __import__("html").escape
 
@@ -458,9 +458,9 @@ st.sidebar.markdown(side_title("sliders", "Cluster Endpoints"), unsafe_allow_htm
 ollama_url = st.sidebar.text_input(
     "Inference Server URL",
     value=DEFAULT_OLLAMA_HOST,
-    help="URL of the OpenVINO server (Ollama-compatible API) on this machine"
+    help="URL of the K13 AI server (Ollama-compatible API): llama.cpp chat + OpenVINO NPU embeddings"
 )
-st.sidebar.markdown(f'<div class="k-hint">FastAPI OpenVINO server (:{ollama_url.rstrip("/").rsplit(":", 1)[-1]})</div>',
+st.sidebar.markdown(f'<div class="k-hint">K13 AI server: llama.cpp chat + OpenVINO embeddings (:{ollama_url.rstrip("/").rsplit(":", 1)[-1]})</div>',
                     unsafe_allow_html=True)
 
 # Connect to Inference Engine & Query OpenVINO Telemetry
@@ -468,7 +468,7 @@ ollama_api = ollama_url.strip().rstrip('/')
 ollama_client = get_ollama_client(ollama_api)
 ollama_connected = False
 available_models = []
-engine_hardware_info = "Intel OpenVINO"
+engine_hardware_info = "llama.cpp + OpenVINO"
 is_openvino = False
 llm_hw = "GPU"
 embed_hw = "NPU"
@@ -481,7 +481,7 @@ try:
         _health = h_resp.json()
         llm_hw = _health.get("llm_hardware", "GPU")
         embed_hw = _health.get("embed_hardware", "NPU")
-        engine_hardware_info = f"OpenVINO ({llm_hw} • {embed_hw})"
+        engine_hardware_info = f"llama.cpp {llm_hw} • OpenVINO {embed_hw}"
 except Exception:
     pass
 
@@ -498,7 +498,7 @@ except Exception:
     ollama_connected = is_openvino
 
 if is_openvino and llm_hw == "CPU":
-    st.sidebar.warning("⚠️ LLM is currently running on CPU fallback.")
+    st.sidebar.warning("⚠️ The chat model is running on the CPU (llama.cpp found no usable GPU).")
     if st.sidebar.button("⚡ Force Reload on GPU", use_container_width=True, key="btn_reload_gpu"):
         try:
             requests.post(f"{ollama_api}/api/reload", timeout=15)
@@ -670,7 +670,7 @@ try:
 except ValueError:
     MAX_NEW_TOKENS = 2048
 _active_meta = LLM_BY_REPO.get(_current_server_model)
-# The server reports a smaller usable window for models whose long-context mode is broken on OpenVINO (Phi: 4096)
+# The server reports the context llama-server was started with for this model (per-model cap, CHAT_MODELS)
 _model_ctx = _active_meta.context if _active_meta else None
 if _health.get("llm_max_context"):
     _model_ctx = min(_model_ctx or 10**9, int(_health["llm_max_context"]))
@@ -785,7 +785,8 @@ if st.sidebar.button("🗑️ Clear Chat History", use_container_width=True,
     release_memory()
     st.rerun()
 st.sidebar.caption(
-    f"Portal: {process_rss_mb() or '?'} MB · OpenVINO server: {_health.get('process_rss_mb') or '?'} MB  \n"
+    f"Portal: {process_rss_mb() or '?'} MB · AI server: {_health.get('process_rss_mb') or '?'} MB · "
+    f"llama-server: {_health.get('llama_rss_mb') or '?'} MB  \n"
     f"Chat history in this tab: {len(_hist)} messages, ~{history_size_mb(_hist):.1f} MB of text and excerpts"
 )
 
@@ -818,9 +819,10 @@ with col2:
 
 with col3:
     _sw_note = " (switching…)" if _switch_state == "loading" else ""
-    _pipe = _health.get("llm_pipeline", "LLMPipeline")
+    _pipe = _health.get("llm_pipeline", "llama.cpp")
+    _ctx_txt = f" • {int(_health['llm_max_context']) // 1024}K ctx" if _health.get("llm_max_context") else ""
     st.markdown(status_card("Active LLM Model", _esc(model_label(_current_server_model)) + _sw_note,
-                            f"INT4 OpenVINO {_esc(_pipe)}", "", "sparkles", "#c084fc"), unsafe_allow_html=True)
+                            f"GGUF {_esc(_pipe)}{_ctx_txt}", "", "sparkles", "#c084fc"), unsafe_allow_html=True)
 
 with col4:
     st.markdown(status_card("Search Strategy", "Hybrid (Vector + URL)", f"{_esc(embed_hw)} Embeddings + Exact Match",
@@ -880,7 +882,7 @@ if not st.session_state.messages and not preset_query:
     st.markdown(
         f'<div class="k-welcome"><div class="k-welcome-logo">{icon("zap", CYAN, 28)}</div>'
         '<h3>Welcome to K13 Intelligence Hub</h3>'
-        '<p>Ask anything grounded on Intel OpenVINO hardware acceleration and Qdrant neural search.</p>'
+        '<p>Ask anything: llama.cpp chat on the Intel Arc GPU, OpenVINO embeddings on the NPU, Qdrant neural search.</p>'
         f'<ul><li>• {_esc(llm_hw)}: INT4 LLM Pipeline ({_esc(model_label(_current_server_model))})</li>'
         f'<li>• {_esc(embed_hw)}: {_esc(_embed_short)} {_embed_dims or ""}-dim Vector Embeddings</li>'
         '<li>• Grounded citations with direct source links</li></ul></div>', unsafe_allow_html=True)
@@ -1112,11 +1114,11 @@ if active_query:
             _es = str(e)
             if any(x in _es for x in ("peer closed connection", "incomplete chunked read", "RemoteProtocolError",
                                       "Connection refused", "Server disconnected")):
-                full_response = (f"⚠️ The OpenVINO server stopped while answering (prompt ≈{_prompt_info.get('total', 0):,} "
+                full_response = (f"⚠️ The chat engine (llama.cpp) stopped while answering (prompt ≈{_prompt_info.get('total', 0):,} "
                                  "tokens). It most likely ran out of GPU memory and is restarting, which takes a minute "
                                  "or two. Lower the Prompt Token Allowance, then ask again.\n\nDetails: {_es}")
             else:
-                full_response = f"⚠️ Generation error from OpenVINO: {_es}"
+                full_response = f"⚠️ Generation error from the chat engine (llama.cpp): {_es}"
             message_placeholder.error(full_response)
 
         # Save to session history

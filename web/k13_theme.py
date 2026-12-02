@@ -272,7 +272,7 @@ def apply_theme(sidebar: bool = False) -> None:
 
 @st.cache_data(ttl=10, show_spinner=False)
 def server_health(url: str = OPENVINO_URL):
-    """/healthz of the OpenVINO server (cached 10 s so every page and the top bar share one call)."""
+    """/healthz of the K13 AI server (cached 10 s so every page and the top bar share one call)."""
     try:
         r = requests.get(f"{url}/healthz", timeout=3)
         if r.ok:
@@ -289,13 +289,13 @@ def top_nav() -> None:
         pill = (f'<span class="k-dot on"></span>GPU: <b>{html.escape(str(h.get("llm_hardware", "?")))}</b>'
                 f' &bull; NPU: <i>{html.escape(str(h.get("embed_hardware", "?")))}</i>')
     else:
-        pill = '<span class="k-dot off"></span>OpenVINO server offline'
+        pill = '<span class="k-dot off"></span>AI server offline'
     with st.container(key="k13_topnav"):
         cols = st.columns([2.5, 1.45, 1.4, 1.15, 1.45, 1.3, 1.75], vertical_alignment="center", gap="small")
         cols[0].markdown(
             f'<div class="k-brand"><div class="k-brand-logo">{icon("zap", CYAN, 22)}</div><div>'
             f'<div class="k-brand-title">K13 AI Hub<span class="k-brand-badge">UBUNTU DESKTOP</span></div>'
-            f'<div class="k-brand-sub">Native OpenVINO &bull; GPU LLM + NPU Embeddings</div></div></div>',
+            f'<div class="k-brand-sub">llama.cpp GPU Chat &bull; OpenVINO NPU Embeddings</div></div></div>',
             unsafe_allow_html=True)
         for col, (path, label, ico) in zip(cols[1:6], PAGES):
             with col:
