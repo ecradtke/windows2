@@ -12,6 +12,10 @@ import openvino_genai as ov_genai
 from transformers import AutoTokenizer
 
 model_dir = sys.argv[1]
+# Vision-language exports (Gemma 3/4) have openvino_language_model.xml instead of openvino_model.xml
+VLM = (os.path.exists(os.path.join(model_dir, "openvino_language_model.xml"))
+       and not os.path.exists(os.path.join(model_dir, "openvino_model.xml")))
+Pipeline = ov_genai.VLMPipeline if VLM else ov_genai.LLMPipeline
 only = sys.argv[2:]  # optional: names of settings to run
 
 SETTINGS = [
@@ -41,8 +45,8 @@ for name, device, props in SETTINGS:
     print(f"=== {name} {props}")
     try:
         t0 = time.time()
-        pipe = ov_genai.LLMPipeline(model_dir, device, **props)
-        print(f"    loaded in {time.time() - t0:.1f}s")
+        pipe = Pipeline(model_dir, device, **props)
+        print(f"    loaded in {time.time() - t0:.1f}s ({Pipeline.__name__})")
     except Exception as e:
         print(f"    LOAD FAILED: {str(e)[:300]}")
         continue
@@ -52,7 +56,7 @@ for name, device, props in SETTINGS:
         cfg.apply_chat_template = False
         try:
             t0 = time.time()
-            out = pipe.generate(p, cfg)
+            out = pipe.generate(p, generation_config=cfg) if VLM else pipe.generate(p, cfg)
             text = out if isinstance(out, str) else (getattr(out, "texts", None) or [str(out)])[0]
             print(f"    {k:5s} ({time.time() - t0:5.1f}s): {text.strip()[:160]!r}")
         except Exception as e:
