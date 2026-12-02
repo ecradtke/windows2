@@ -78,8 +78,9 @@ def release_memory():
 llm_pipeline = None
 # True when the loaded chat model is a vision-language export (Gemma 3/4 and similar), run via VLMPipeline
 llm_is_vlm = False
-# "SDPA" when the model was loaded with whole-prompt prefill (LongRoPE models such as Phi-4 Mini), else "default"
-llm_attention_backend = "default"
+# Usable context (prompt + answer, in tokens) of the loaded model when it is smaller than its advertised one:
+# 4096 for LongRoPE models (Phi-4 Mini, Phi-3.5 Mini), see longrope_original_ctx(). None = no extra limit.
+llm_max_context = None
 llm_tokenizer = None
 embed_model = None
 embed_tokenizer = None
@@ -156,11 +157,11 @@ def longrope_original_ctx(model_dir: str) -> Optional[int]:
     """original_max_position_embeddings (e.g. 4096) when the model uses LongRoPE (Phi-3.5 Mini, Phi-4 Mini), else None.
 
     LongRoPE models switch their rotary position scaling from 'short' to 'long' factors once the sequence is longer
-    than original_max_position_embeddings. The OpenVINO export decides this per inference call from the highest
-    position in that call. OpenVINO GenAI's default LLMPipeline on GPU/CPU prefills the prompt in 256-token chunks
-    (SchedulerConfig.max_num_batched_tokens=256, dynamic_split_fuse=True), so for a prompt over ~4K tokens the
-    first chunks are encoded with short factors and the rest with long factors. The KV cache then mixes two
-    incompatible position encodings and the model writes garbage ('0-0-10-0w-...', 'and and and').
+    than original_max_position_embeddings. Measured on the K13 (OpenVINO/GenAI 2026.4.1, OpenVINO/Phi-4-mini-instruct-
+    int4-ov, ./scripts/llm-probe.sh): a 3.3K-token prompt is answered correctly on GPU and CPU, a 6.3K-token prompt
+    comes out as garbage ('in ( ( ( and and ...') on GPU and CPU, with the default and the SDPA backend alike. So the
+    long-context path of this export does not work, and the whole sequence (prompt + answer) must stay under the
+    switch: the server reports it as llm_max_context, the portal fits prompts to it, and answers are capped to it.
     """
     try:
         with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
@@ -192,7 +193,7 @@ def ensure_llm_downloaded(target_repo: str):
 
 def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     global llm_pipeline, llm_tokenizer, active_llm_device, llm_init_error, current_llm_repo, llm_is_vlm, llm_fallback_reason
-    global llm_attention_backend
+    global llm_max_context
     import openvino_genai as ov_genai
     from huggingface_hub import snapshot_download
 
@@ -228,27 +229,15 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
     vlm = is_vlm_dir(model_local_dir)
     PipelineClass = ov_genai.VLMPipeline if vlm else ov_genai.LLMPipeline
     kind = "VLMPipeline (vision-language export, used for text chat)" if vlm else "LLMPipeline"
-    # LongRoPE models (Phi) must see the whole prompt in one prefill, see longrope_original_ctx().
-    # The stateful SDPA backend does that; the default backend would prefill in 256-token chunks.
-    pipe_kwargs = {}
     longrope_ctx = None if vlm else longrope_original_ctx(model_local_dir)
     if longrope_ctx:
-        pipe_kwargs["ATTENTION_BACKEND"] = "SDPA"
-        logger.info(f"[longrope] {target_repo} uses LongRoPE (switches at {longrope_ctx} tokens): "
-                    "loading with ATTENTION_BACKEND=SDPA so long prompts are prefilled in one pass.")
+        logger.info(f"[longrope] {target_repo} uses LongRoPE: its long-context mode gives garbage on OpenVINO, "
+                    f"so prompt + answer are limited to {longrope_ctx} tokens.")
     logger.info(f"Compiling LLM pipeline [{target_repo}] on Intel {target_device} with {kind}...")
     try:
         # No extra plugin properties: KV_CACHE_PRECISION/ENABLE_MMAP/CACHE_DIR overrides broke GPU execution.
-        try:
-            llm_pipeline = PipelineClass(model_path, target_device, **pipe_kwargs)
-        except Exception as be:
-            if not pipe_kwargs:
-                raise
-            logger.error(f"[longrope] ATTENTION_BACKEND=SDPA failed ({be}); loading with the default backend. "
-                         "Prompts over ~4K tokens will give garbled answers with this model.")
-            pipe_kwargs = {}
-            llm_pipeline = PipelineClass(model_path, target_device)
-        llm_attention_backend = pipe_kwargs.get("ATTENTION_BACKEND", "default")
+        llm_pipeline = PipelineClass(model_path, target_device)
+        llm_max_context = longrope_ctx
         llm_is_vlm = vlm
         llm_fallback_reason = None
         active_llm_device = target_device
@@ -263,8 +252,8 @@ def load_llm_pipeline(device: str = "GPU", repo_id: str = None):
         if target_device != "CPU":
             logger.warning("Attempting fallback compilation to Intel CPU (OpenVINO accelerated)...")
             try:
-                llm_pipeline = PipelineClass(model_path, "CPU", **pipe_kwargs)
-                llm_attention_backend = pipe_kwargs.get("ATTENTION_BACKEND", "default")
+                llm_pipeline = PipelineClass(model_path, "CPU")
+                llm_max_context = longrope_ctx
                 llm_is_vlm = vlm
                 active_llm_device = "CPU"
                 current_llm_repo = target_repo
@@ -669,6 +658,17 @@ def count_tokens(text: str) -> int:
     return int(len(text) / 3.5) + 1
 
 
+def answer_token_limit(n_prompt: int) -> int:
+    """max_new_tokens for this prompt: MAX_NEW_TOKENS, but never past llm_max_context (Phi's 4096-token switch)."""
+    if llm_max_context:
+        if n_prompt >= llm_max_context - 16:
+            raise HTTPException(status_code=400, detail=(
+                f"The prompt is {n_prompt:,} tokens, but {current_llm_repo} only works up to {llm_max_context:,} tokens "
+                "(prompt + answer) on OpenVINO. Lower the Prompt Token Allowance or pick another model."))
+        return max(1, min(MAX_NEW_TOKENS, llm_max_context - n_prompt - 8))
+    return MAX_NEW_TOKENS
+
+
 def fit_chat_prompt(messages: List[Dict[str, str]]):
     """Chat-format the messages. The prompt is sent as it is: its size is set by the portal's Prompt Token
     Allowance slider, not by the server. Returns (prompt, n_tokens, trimmed=False)."""
@@ -760,7 +760,7 @@ async def health():
         "embed_fallback_reason": embed_fallback_reason,
         "llm_pipeline": "VLMPipeline" if llm_is_vlm else "LLMPipeline",
         "process_rss_mb": process_rss_mb(),
-        "llm_attention_backend": llm_attention_backend,
+        "llm_max_context": llm_max_context,
         "max_new_tokens": MAX_NEW_TOKENS,
         "current_model": current_llm_repo,
         "model_switch": model_switch_status,
@@ -1043,6 +1043,7 @@ async def ollama_chat(req: OllamaChatRequest):
 
     msg_dicts = [{"role": m.role, "content": m.content} for m in req.messages]
     formatted_prompt, n_prompt, prompt_trimmed = fit_chat_prompt(msg_dicts)
+    n_new = answer_token_limit(n_prompt)
 
     if req.stream:
         async def stream_generator():
@@ -1069,7 +1070,7 @@ async def ollama_chat(req: OllamaChatRequest):
                 try:
                     import openvino_genai as ov_genai
                     gen_config = ov_genai.GenerationConfig()
-                    gen_config.max_new_tokens = MAX_NEW_TOKENS
+                    gen_config.max_new_tokens = n_new
                     t0 = time.time()
                     result = locked_generate(formatted_prompt, gen_config, streamer)
                     t_end = time.time()
@@ -1112,7 +1113,7 @@ async def ollama_chat(req: OllamaChatRequest):
     else:
         import openvino_genai as ov_genai
         gen_config = ov_genai.GenerationConfig()
-        gen_config.max_new_tokens = MAX_NEW_TOKENS
+        gen_config.max_new_tokens = n_new
         output = await asyncio.to_thread(locked_generate, formatted_prompt, gen_config)
         return {
             "model": req.model,
@@ -1133,6 +1134,7 @@ async def ollama_generate(req: OllamaGenerateRequest):
         msgs.append({"role": "system", "content": req.system})
     msgs.append({"role": "user", "content": req.prompt})
     prompt, n_prompt, prompt_trimmed = fit_chat_prompt(msgs)
+    n_new = answer_token_limit(n_prompt)
 
     if req.stream:
         async def stream_generator():
@@ -1159,7 +1161,7 @@ async def ollama_generate(req: OllamaGenerateRequest):
                 try:
                     import openvino_genai as ov_genai
                     gen_config = ov_genai.GenerationConfig()
-                    gen_config.max_new_tokens = MAX_NEW_TOKENS
+                    gen_config.max_new_tokens = n_new
                     t0 = time.time()
                     result = locked_generate(prompt, gen_config, streamer)
                     t_end = time.time()
@@ -1201,7 +1203,7 @@ async def ollama_generate(req: OllamaGenerateRequest):
     else:
         import openvino_genai as ov_genai
         gen_config = ov_genai.GenerationConfig()
-        gen_config.max_new_tokens = MAX_NEW_TOKENS
+        gen_config.max_new_tokens = n_new
         output = await asyncio.to_thread(locked_generate, prompt, gen_config)
         return {
             "model": req.model,

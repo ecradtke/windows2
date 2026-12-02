@@ -113,9 +113,9 @@ Or step by step:
 - **"Switch failed ... did not fit on the Intel GPU":** the model is too big for the ~6.8 GB GPU budget; the previous model was restored. Choose a smaller one.
 - **Answer stops with "peer closed connection" and the OpenVINO service restarts:** the prompt was too long for GPU memory.
   Lower the Prompt Token Allowance slider in the portal and ask again.
-- **Phi-4 Mini / Phi-3.5 Mini answers are garbage (`0-0-10-0w-...`, `and and and`) on long prompts:** check that
-  `curl -s localhost:11434/healthz` shows `"llm_attention_backend": "SDPA"` while a Phi model is loaded, and look for
-  `[longrope]` lines in `./scripts/k13ctl.sh logs openvino`.
+- **Phi-4 Mini / Phi-3.5 Mini answers are garbage (`0-0-10-0w-...`, `and and and`):** their long-context mode does not work on
+  OpenVINO, so they are limited to 4,096 tokens. `curl -s localhost:11434/healthz` should show `"llm_max_context": 4096`
+  with Phi loaded. `./scripts/llm-probe.sh` tests any model at short and long prompt sizes.
 - **Portal says inference server unreachable:** the OpenVINO service may still be loading models; check `k13ctl.sh status`.
 - **RSS sync fails to connect to PostgreSQL:** wrong `PG_HOST`/`PG_PORT` in `.env`, or the NAS firewall. Test: `nc -zv $PG_HOST $PG_PORT`.
 - **`.env` edits ignored:** services read `.env` at start: `./scripts/k13ctl.sh restart all`.

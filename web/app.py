@@ -153,9 +153,11 @@ def tokens_per_excerpt(cap_chars: int) -> int:
 
 
 def effective_budget(budget_tokens: int, model_context: int | None, max_new_tokens: int) -> int:
-    """The allowance, capped so prompt + answer fit in the model's context window."""
+    """The allowance, capped so prompt + answer fit in the model's context window.
+    Room kept for the answer: MAX_NEW_TOKENS, but at most a quarter of a small window (e.g. Phi's 4096)."""
     if model_context:
-        return max(BUDGET_MIN // 2, min(budget_tokens, model_context - max_new_tokens - 256))
+        answer = min(max_new_tokens, model_context // 4)
+        return max(256, min(budget_tokens, model_context - answer - 64))
     return budget_tokens
 
 
@@ -667,7 +669,11 @@ try:
 except ValueError:
     MAX_NEW_TOKENS = 2048
 _active_meta = LLM_BY_REPO.get(_current_server_model)
-run_budget = effective_budget(ctx_budget, _active_meta.context if _active_meta else None, MAX_NEW_TOKENS)
+# The server reports a smaller usable window for models whose long-context mode is broken on OpenVINO (Phi: 4096)
+_model_ctx = _active_meta.context if _active_meta else None
+if _health.get("llm_max_context"):
+    _model_ctx = min(_model_ctx or 10**9, int(_health["llm_max_context"]))
+run_budget = effective_budget(ctx_budget, _model_ctx, MAX_NEW_TOKENS)
 _sys_t = est_tokens(SYSTEM_PROMPT) + PROMPT_OVERHEAD_TOKENS
 _full_excerpt_t = tokens_per_excerpt(EXCERPT_STORED_MAX)
 _excerpt_room = max(run_budget - _sys_t - 50, 0)  # ~50 tokens for a typical question
@@ -692,9 +698,10 @@ else:
     _budget_note = (f"Very large budget (~{_kb}KB): needs a 128k-context model and plenty of GPU memory. "
                     "Use 'Reload models' on the Model Switcher tab if memory runs low.")
 _budget_note += f" Covers system prompt (~{_sys_t:,} tok) + question + excerpts."
-if run_budget < ctx_budget and _active_meta:
-    _budget_note += (f" ⚠️ Capped to {run_budget:,} tokens: {_active_meta.name} has a {_active_meta.context // 1000}k "
-                     f"context window and needs {MAX_NEW_TOKENS:,} for the answer.")
+if run_budget < ctx_budget and _model_ctx:
+    _mname = _active_meta.name if _active_meta else "This model"
+    _budget_note += (f" ⚠️ Capped to {run_budget:,} tokens: {_mname} works with up to {_model_ctx:,} tokens "
+                     f"(prompt + answer), and part of that is kept for the answer.")
 _budget_hint.markdown(f'<div class="k-hint" style="margin-top:2px">{_budget_note}</div>', unsafe_allow_html=True)
 
 # ==============================================================================
