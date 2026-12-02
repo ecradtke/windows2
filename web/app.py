@@ -154,9 +154,10 @@ def tokens_per_excerpt(cap_chars: int) -> int:
 
 def effective_budget(budget_tokens: int, model_context: int | None, max_new_tokens: int) -> int:
     """The allowance, capped so prompt + answer fit in the model's context window.
-    Room kept for the answer: MAX_NEW_TOKENS, but at most a quarter of a small window (e.g. Phi's 4096)."""
+    Room kept for the answer: MAX_NEW_TOKENS, but at most max(1024, window/8): 1,024 for Phi (4K), ~3K for
+    Gemma 4 E4B (24K), 4K for 32K models, 8K for 128K models. The server stops longer answers at the window."""
     if model_context:
-        answer = min(max_new_tokens, model_context // 4)
+        answer = min(max_new_tokens, max(1024, model_context // 8))
         return max(256, min(budget_tokens, model_context - answer - 64))
     return budget_tokens
 
