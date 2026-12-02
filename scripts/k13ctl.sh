@@ -36,7 +36,8 @@ case "${1:-status}" in
   logs)
     [[ -n "${2:-}" ]] || die "usage: $0 logs {qdrant|openvino|web|rss}"
     u="$(unit_of "$2")"; [[ "$2" == rss ]] && u=k13-rss-sync.service
-    journalctl -fu "$u" -n 100
+    # follow live only in a terminal; piped (| tail, | grep) it prints the last lines and exits
+    if [[ -t 1 ]]; then journalctl -fu "$u" -n 100; else journalctl -u "$u" -n "${3:-200}" --no-pager; fi
     ;;
   test)
     log "Embedding test..."

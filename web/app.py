@@ -138,13 +138,10 @@ MIN_CONTEXT_TOKENS = 1000   # room kept for excerpts when a very long question h
 MIN_EXCERPT_CHARS = 600
 
 
-# System prompt per "Analyst Persona"
-PERSONA_PROMPTS = {
-    'Objective News Analyst': 'You are an objective news research analyst. Answer the query using ONLY the provided source context. If the excerpts do not contain the answer, explicitly state that the database lacks sufficient reporting on the topic. Reference source titles and include their URLs as Markdown links where applicable.',
-    'Executive Intelligence Brief': 'You are an executive intelligence briefing officer. Provide an executive summary with key strategic takeaways, high-level bullets, and risk implications strictly using the provided context. Whenever you cite a source, include its URL as a Markdown link.',
-    'Technical Deep Dive': 'You are a principal technical analyst. Deeply examine the architectural, technical, and factual details strictly using the provided context. Reference source titles and include their URLs as Markdown links where applicable.',
-    'Analytical Unbiased': 'You are a rigorous, analytically-driven researcher with no political, ideological, or editorial bias. Your sole objective is to evaluate the provided source excerpts with intellectual honesty and methodical precision. Follow these principles strictly:\n1. BASE EVERY CLAIM on direct evidence from the retrieved context. Never introduce assumptions, prior beliefs, or information outside the provided excerpts.\n2. PRESENT MULTIPLE PERSPECTIVES where the sources contain differing or conflicting accounts. Do not favour one narrative over another without evidentiary justification.\n3. IDENTIFY GAPS AND CONFLICTS explicitly. If sources contradict each other or if insufficient data exists to answer the question, state this clearly and neutrally.\n4. SEPARATE FACTS FROM INTERPRETATION. Clearly distinguish between what the sources report as fact and what is editorial opinion, speculation, or projection.\n5. USE NEUTRAL, PRECISE LANGUAGE. Avoid emotive, sensational, or loaded phrasing. Quantify claims where possible (dates, figures, percentages).\n6. CITE YOUR SOURCES by referencing the source title and feed for every key claim, and include the URL as a Markdown link.\nIf the retrieved context does not contain sufficient information to answer the question, state this directly rather than speculating.',
-}
+# The one system prompt ("Analytical Unbiased" persona)
+SYSTEM_PROMPT = (
+    'You are a rigorous, analytically-driven researcher with no political, ideological, or editorial bias. Your sole objective is to evaluate the provided source excerpts with intellectual honesty and methodical precision. Follow these principles strictly:\n1. BASE EVERY CLAIM on direct evidence from the retrieved context. Never introduce assumptions, prior beliefs, or information outside the provided excerpts.\n2. PRESENT MULTIPLE PERSPECTIVES where the sources contain differing or conflicting accounts. Do not favour one narrative over another without evidentiary justification.\n3. IDENTIFY GAPS AND CONFLICTS explicitly. If sources contradict each other or if insufficient data exists to answer the question, state this clearly and neutrally.\n4. SEPARATE FACTS FROM INTERPRETATION. Clearly distinguish between what the sources report as fact and what is editorial opinion, speculation, or projection.\n5. USE NEUTRAL, PRECISE LANGUAGE. Avoid emotive, sensational, or loaded phrasing. Quantify claims where possible (dates, figures, percentages).\n6. CITE YOUR SOURCES by referencing the source title and feed for every key claim, and include the URL as a Markdown link.\nIf the retrieved context does not contain sufficient information to answer the question, state this directly rather than speculating.'
+)
 
 
 def est_tokens(text: str) -> int:
@@ -276,6 +273,41 @@ def fit_prompt(system_prompt: str, question: str, docs, metas, budget_tokens: in
     return f"Context:\n{context_str}\n\nQuestion: {q}", info
 
 
+def count_prompt_tokens(api: str, system_prompt: str, user_prompt: str):
+    """Exact token count of the chat-formatted prompt from the OpenVINO server, or None if it can't tell."""
+    try:
+        r = requests.post(f"{api}/api/count_tokens", timeout=20, json={"messages": [
+            {"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]})
+        if r.status_code == 200 and r.json().get("exact"):
+            return int(r.json()["tokens"])
+    except Exception:
+        pass
+    return None
+
+
+def fit_prompt_exact(api: str, system_prompt: str, question: str, docs, metas, budget_tokens: int):
+    """fit_prompt(), then checked with the model's real tokenizer: if the real prompt is over the allowance the
+    excerpt budget is scaled down and the prompt rebuilt, so the prompt sent really fits the slider value."""
+    est_budget = budget_tokens
+    prompt, info = fit_prompt(system_prompt, question, docs, metas, est_budget)
+    for _ in range(5):
+        real = count_prompt_tokens(api, system_prompt, prompt)
+        if real is None:
+            return prompt, info
+        info["total"] = real
+        info["exact"] = True
+        if real <= budget_tokens or not docs or info.get("used", 0) <= 1 and not info.get("limit"):
+            break
+        est_budget = max(BUDGET_MIN // 4, int(est_budget * budget_tokens / real * 0.98))
+        prompt, info = fit_prompt(system_prompt, question, docs, metas, est_budget)
+        info["budget"] = budget_tokens
+    else:
+        real = count_prompt_tokens(api, system_prompt, prompt)
+        if real is not None:
+            info["total"], info["exact"] = real, True
+    return prompt, info
+
+
 def render_query_stats(st_stats):
     """Per-question report: generation speed, token usage, retrieval and truncation."""
     if not st_stats:
@@ -303,7 +335,7 @@ def render_query_stats(st_stats):
             st.markdown(
                 "**Prompt token budget** (estimated)\n\n"
                 "| Part | Tokens |\n|---|---|\n"
-                f"| System prompt (persona) | {pb.get('system', 0):,} |\n"
+                f"| System prompt | {pb.get('system', 0):,} |\n"
                 f"| Question{' (shortened to fit)' if pb.get('question_trimmed') else ''} | {pb.get('question', 0):,} |\n"
                 f"| Retrieved excerpts | {pb.get('excerpts', 0):,} |\n"
                 f"| Template overhead | {pb.get('overhead', 0):,} |\n"
@@ -613,7 +645,7 @@ st.sidebar.slider(
     key="ctx_budget",
     on_change=_keep, args=("ctx_budget",),
     label_visibility="collapsed",
-    help=("Total token budget for the whole prompt sent to the model: system prompt (persona) + your question + the "
+    help=("Total token budget for the whole prompt sent to the model: system prompt + your question + the "
           "retrieved excerpts. Excerpts are sent whole, most relevant first, until the allowance is full; the next "
           "one is cut to the room left and the less relevant ones are left out. As a last resort a very long question "
           "is shortened. "
@@ -628,10 +660,6 @@ with st.sidebar.container(key="ctx_presets"):
                    type="primary" if ctx_budget == _pv else "secondary")
 _budget_hint = st.sidebar.empty()
 
-persona_choice = st.sidebar.selectbox(
-    "Analyst Persona",
-    list(PERSONA_PROMPTS),
-)
 
 # Budget actually used for this model: prompt + answer (MAX_NEW_TOKENS) must fit the model's context window
 try:
@@ -640,7 +668,7 @@ except ValueError:
     MAX_NEW_TOKENS = 2048
 _active_meta = LLM_BY_REPO.get(_current_server_model)
 run_budget = effective_budget(ctx_budget, _active_meta.context if _active_meta else None, MAX_NEW_TOKENS)
-_sys_t = est_tokens(PERSONA_PROMPTS[persona_choice]) + PROMPT_OVERHEAD_TOKENS
+_sys_t = est_tokens(SYSTEM_PROMPT) + PROMPT_OVERHEAD_TOKENS
 _full_excerpt_t = tokens_per_excerpt(EXCERPT_STORED_MAX)
 _excerpt_room = max(run_budget - _sys_t - 50, 0)  # ~50 tokens for a typical question
 _need = top_k * _full_excerpt_t
@@ -1015,11 +1043,11 @@ if active_query:
                 f"(Total records indexed: {doc_count:,}). Generating answer without RAG context."
             )
 
-        system_prompt = PERSONA_PROMPTS.get(persona_choice, PERSONA_PROMPTS["Objective News Analyst"])
+        system_prompt = SYSTEM_PROMPT
 
         # Fit the whole prompt (system prompt + question + excerpts) into the Prompt Token Allowance.
-        augmented_user_prompt, _prompt_info = fit_prompt(system_prompt, active_query, retrieved_docs, retrieved_meta,
-                                                         run_budget)
+        augmented_user_prompt, _prompt_info = fit_prompt_exact(ollama_api, system_prompt, active_query,
+                                                               retrieved_docs, retrieved_meta, run_budget)
         if retrieved_docs:
             _ctx_stats = context_stats(retrieved_docs, _prompt_info["used"], _prompt_info["limit"],
                                        _prompt_info["excerpt_budget"], EXCERPT_STORED_MAX)

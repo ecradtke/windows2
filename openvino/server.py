@@ -1010,6 +1010,20 @@ async def ollama_embeddings(req: OllamaEmbedRequest):
     vec = await asyncio.to_thread(compute_embedding, query)
     return {"embedding": vec}
 
+class CountTokensRequest(BaseModel):
+    messages: List[OllamaChatMessage]
+
+
+@app.post("/api/count_tokens")
+async def api_count_tokens(req: CountTokensRequest):
+    """Exact prompt size in the loaded model's tokens (chat template included). The portal uses it to fit the
+    excerpts to the Prompt Token Allowance: its own character-based estimate is far off for URLs and numbers."""
+    msgs = [{"role": m.role, "content": m.content} for m in req.messages]
+    prompt = await asyncio.to_thread(format_chat_prompt, msgs)
+    n = await asyncio.to_thread(count_tokens, prompt)
+    return {"tokens": n, "exact": llm_tokenizer is not None, "model": current_llm_repo}
+
+
 @app.post("/api/embed")
 async def ollama_embed(req: OllamaEmbedRequest):
     """Ollama batch embed endpoint."""
