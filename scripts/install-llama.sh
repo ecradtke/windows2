@@ -26,6 +26,8 @@ while [[ $# -gt 0 ]]; do
 done
 [[ "$BACKEND" == vulkan || "$BACKEND" == sycl ]] || die "--backend must be vulkan or sycl"
 [[ $EUID -ne 0 ]] || die "Run this as your normal user, not root (it calls sudo when needed)."
+# Never exit silently: name the step that failed
+trap 'rc=$?; printf "[!] ERROR: install-llama.sh failed (exit %s) at line %s: %s\n" "$rc" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 SRC=/opt/k13/llama.cpp
 BIN="$SRC/build/bin/llama-server"
@@ -57,7 +59,8 @@ fi
 cd "$SRC"
 git fetch --quiet --tags origin
 if [[ -z "$REF" ]]; then
-  REF="$(git tag -l 'b[0-9]*' --sort=-v:refname | head -n1)"
+  # sed reads the whole list (head would close the pipe early and SIGPIPE would abort the script under pipefail)
+  REF="$(git tag -l 'b[0-9]*' --sort=-v:refname | sed -n 1p)"
   [[ -n "$REF" ]] || die "Could not find a llama.cpp release tag; pass one with --ref"
 fi
 log "Checking out llama.cpp $REF..."
@@ -78,7 +81,8 @@ cmake -B build "${OPTS[@]}" >/dev/null
 log "Building llama-server with $JOBS jobs (5-15 minutes the first time)..."
 cmake --build build --config Release -j "$JOBS" --target llama-server || true
 [[ -x "$BIN" ]] || die "Build failed: $BIN was not created. Re-run with: cmake --build $SRC/build --config Release --target llama-server"
-ok "Built $("$BIN" --version 2>&1 | grep -m1 -E 'version' || echo "$REF")"
+VER="$("$BIN" --version 2>&1 | sed -n '/version/{p;q}' || true)"
+ok "Built llama-server ${VER:-$REF} -> $BIN"
 echo "$BACKEND $REF" > "$SRC/K13_BUILD"
 
 # ---- 4. Settings + restart -------------------------------------------------------------

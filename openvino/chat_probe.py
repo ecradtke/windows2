@@ -20,8 +20,7 @@ QUESTION = "What is the secret project codename mentioned in the minutes? Answer
 
 def count(url, text):
     r = requests.post(f"{url}/api/count_tokens", timeout=120, json={"messages": [{"role": "user", "content": text}]})
-    r.raise_for_status()
-    j = r.json()
+    j = r.json() if r.ok else {}
     if not j.get("exact"):
         sys.exit("The server cannot count tokens yet (chat model not loaded?). Check: ./scripts/k13ctl.sh status")
     return int(j["tokens"])
@@ -40,14 +39,39 @@ def build(url, target):
     return text, real
 
 
+def wait_ready(url, max_wait):
+    """Wait until the chat model is loaded; return /healthz or None (with a plain message)."""
+    t0 = time.time()
+    while True:
+        try:
+            h = requests.get(f"{url}/healthz", timeout=20).json()
+            sw = h.get("model_switch") or {}
+            if h.get("llm_loaded") and sw.get("state") != "loading":
+                return h
+            if sw.get("state") == "error":
+                print(f"[!] Chat model failed to start: {sw.get('error') or h.get('llm_error')}")
+                return None
+            msg = f"chat model {sw.get('state', '?')} ({sw.get('model', '?')})"
+        except (requests.RequestException, ValueError) as e:
+            msg = f"server not answering yet ({type(e).__name__})"
+        if time.time() - t0 > max_wait:
+            print(f"[!] Gave up waiting: {msg}. Look at: ./scripts/k13ctl.sh logs openvino")
+            return None
+        print(f"[*] Waiting ({int(time.time() - t0)}s): {msg}")
+        time.sleep(10)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:11434")
+    ap.add_argument("--wait", type=int, default=900, help="seconds to wait for the chat model (default: %(default)s)")
     ap.add_argument("--sizes", default="2000,8000,16000,24000,30000",
                     help="comma-separated prompt sizes in tokens (default: %(default)s)")
     a = ap.parse_args()
     url = a.url.rstrip("/")
-    h = requests.get(f"{url}/healthz", timeout=10).json()
+    h = wait_ready(url, a.wait)
+    if not h:
+        return 1
     ctx = h.get("llm_max_context")
     print(f"Model: {h.get('current_model')} | engine: {h.get('llm_pipeline')} on {h.get('llm_hardware')} "
           f"({h.get('llm_device_name')}, layers on GPU {h.get('llm_gpu_layers')}) | context: {ctx}")
@@ -84,4 +108,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except requests.RequestException as e:
+        sys.exit(f"[!] Lost the connection to the server: {e}. Look at: ./scripts/k13ctl.sh logs openvino")
+    except KeyboardInterrupt:
+        sys.exit(130)
