@@ -72,6 +72,10 @@ def cmd_status() -> None:
         if key == "rss" and s.get("last_run"):
             extra = (extra + " " if extra else "") + f"last run {s['last_run']} (exit {s.get('last_exit')})"
         print(f"{key:9s} {s['state']:13s} {('pid ' + str(s['pid'])) if s['pid'] else '':11s} {s['uptime']:9s} {mem:>10s}  {extra}")
+        if s["state"] == "failed":
+            errs = k.tail(k.log_path(key), 3, "err")
+            if errs:
+                print(f"{'':9s} last error: {errs[-1].strip()[:200]}   (more: scripts\\k13ctl logs {key} 60)")
     t = k.task_info(k.TASK_RSS)
     if "error" not in t:
         print(f"{'rss timer':9s} {t.get('state', '?'):13s} next {t.get('next_run') or '-'}  last {t.get('last_run') or '-'}")

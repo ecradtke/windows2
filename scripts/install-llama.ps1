@@ -17,10 +17,28 @@ param([ValidateSet('vulkan', 'sycl', 'cpu')][string]$Backend = 'vulkan', [string
 . "$PSScriptRoot\_lib.ps1"
 $P = Get-K13Paths
 
-Write-Log "Finding llama.cpp release '$Ref'..."
-$rel = Get-GitHubReleaseAssets 'ggml-org/llama.cpp' $Ref
-$url = $rel.Urls | Where-Object { $_ -match "bin-win-$Backend-x64\.zip$" } | Select-Object -First 1
-if (-not $url) { Stop-WithError "Release $($rel.Tag) has no win-$Backend-x64 build. Try another -Ref, or see github.com/ggml-org/llama.cpp/releases." }
+$pattern = "bin-win-$Backend-x64\.zip$"
+if ($Ref -eq 'latest') {
+    # GitHub's "latest release" of ggml-org/llama.cpp is not always a b#### build with Windows binaries (it can be
+    # another kind of release, such as v1.1.0), so take the newest release that actually has the zip we need.
+    Write-Log "Finding the newest llama.cpp release with a win-$Backend-x64 build..."
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30' -UseBasicParsing `
+        -Headers @{ 'User-Agent' = 'k13-installer' }
+    $rel = $null; $url = $null
+    foreach ($r in $rels) {
+        if ($r.draft -or $r.prerelease) { continue }
+        $hit = @($r.assets | ForEach-Object { $_.browser_download_url } | Where-Object { $_ -match $pattern }) | Select-Object -First 1
+        if ($hit) { $rel = [pscustomobject]@{ Tag = $r.tag_name }; $url = $hit; break }
+    }
+    if (-not $url) { Stop-WithError "None of the 30 newest llama.cpp releases has a win-$Backend-x64 build. Pick one with -Ref b#### from github.com/ggml-org/llama.cpp/releases." }
+} else {
+    Write-Log "Finding llama.cpp release '$Ref'..."
+    $rel = Get-GitHubReleaseAssets 'ggml-org/llama.cpp' $Ref
+    $url = $rel.Urls | Where-Object { $_ -match $pattern } | Select-Object -First 1
+    if (-not $url) { Stop-WithError "Release $($rel.Tag) has no win-$Backend-x64 build. Try another -Ref, or see github.com/ggml-org/llama.cpp/releases." }
+}
+Write-Ok "Using llama.cpp $($rel.Tag)"
 
 $tmp = Join-Path $env:TEMP ("k13-llama-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $tmp | Out-Null
