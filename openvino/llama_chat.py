@@ -467,8 +467,8 @@ class LlamaServer:
         lines = [l for l in tail if re.search(r"error|failed|out of memory|unable|cannot|ErrorOutOf", l, re.I)]
         if lines or tail:
             return (lines[-1] if lines else tail[-1]).strip()[:400]
-        return ("no output (it crashed before printing anything: run scripts\\diagnose-gpu.cmd to see whether "
-                "llama-server.exe can start and which GPU it finds)")
+        return ("no output (it crashed before printing anything; on Windows this is usually a Visual C++ runtime "
+                "older than 14.40: run scripts\\update-vcredist.cmd, then scripts\\diagnose-gpu.cmd)")
 
     def _pump(self, proc: subprocess.Popen):
         """Copy llama-server's output to our log (logs\\openvino.log) and pick out the device it runs on."""

@@ -93,15 +93,11 @@ if ([version]$ver -lt [version]'3.10' -or [version]$ver -ge [version]'3.14') {
     Write-Warn "OpenVINO publishes wheels for Python 3.10-3.13; $ver may not work. Use -Python to pick another one."
 }
 
-# ---- 2b. Microsoft Visual C++ runtime (PyTorch and OpenVINO need it; without it `import torch` fails with WinError 1114/126)
-$vc = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
-if ($vc -and $vc.Installed -eq 1) { Write-Ok "Visual C++ runtime $($vc.Version) present." }
-elseif (Get-Command winget.exe -ErrorAction SilentlyContinue) {
-    Write-Log 'Installing the Microsoft Visual C++ Redistributable (needed by PyTorch/OpenVINO; may show an admin prompt)...'
-    & winget.exe install --id Microsoft.VCRedist.2015+.x64 -e --silent --accept-package-agreements --accept-source-agreements | Out-Host
-} else {
-    Write-Warn 'Microsoft Visual C++ Redistributable missing: install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then rerun.'
-}
+# ---- 2b. Microsoft Visual C++ runtime ------------------------------------------------
+# PyTorch and the llama.cpp release builds are compiled with Visual Studio 2022 17.10 or newer and need runtime
+# 14.40+. With an older msvcp140.dll, llama-server.exe crashes at once with 0xC0000005 (even on --version) and
+# torch fails with WinError 126 (shm.dll). Version 14.40 is the minimum; the installer puts on the latest.
+Update-VCRuntime
 
 # ---- 3. Folders ---------------------------------------------------------------
 Write-Log 'Creating folders...'
