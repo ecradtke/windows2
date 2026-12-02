@@ -15,7 +15,7 @@ esc = html.escape
 
 page_title("settings", "Configuration (.env)",
            f"Read-only view of <span class='mono'>{esc(str(ENV_PATH))}</span>. Passwords, tokens and PINs are masked. "
-           "Edit the file on the server (nano .env), then restart the affected service from the k13ctl Services tab.")
+           "Edit the file on the server (notepad .env), then restart the affected service from the k13ctl Services tab.")
 
 rows = parse_env(ENV_PATH)
 using_example = False
@@ -23,7 +23,7 @@ if not rows and EXAMPLE_PATH.exists():
     rows = parse_env(EXAMPLE_PATH)
     using_example = True
     st.warning(f"{ENV_PATH} was not found, so the defaults from .env.example are shown. "
-               "Copy it to .env (chmod 600) and fill in real values.")
+               "Copy it to .env (scripts\\install.cmd does this) and fill in real values.")
 elif not rows:
     st.error(f"Neither {ENV_PATH} nor .env.example could be read.")
 

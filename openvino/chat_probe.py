@@ -22,7 +22,7 @@ def count(url, text):
     r = requests.post(f"{url}/api/count_tokens", timeout=120, json={"messages": [{"role": "user", "content": text}]})
     j = r.json() if r.ok else {}
     if not j.get("exact"):
-        sys.exit("The server cannot count tokens yet (chat model not loaded?). Check: ./scripts/k13ctl.sh status")
+        sys.exit("The server cannot count tokens yet (chat model not loaded?). Check: scripts\\k13ctl status")
     return int(j["tokens"])
 
 
@@ -55,7 +55,7 @@ def wait_ready(url, max_wait):
         except (requests.RequestException, ValueError) as e:
             msg = f"server not answering yet ({type(e).__name__})"
         if time.time() - t0 > max_wait:
-            print(f"[!] Gave up waiting: {msg}. Look at: ./scripts/k13ctl.sh logs openvino")
+            print(f"[!] Gave up waiting: {msg}. Look at: scripts\\k13ctl logs openvino")
             return None
         print(f"[*] Waiting ({int(time.time() - t0)}s): {msg}")
         time.sleep(10)
@@ -111,6 +111,6 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except requests.RequestException as e:
-        sys.exit(f"[!] Lost the connection to the server: {e}. Look at: ./scripts/k13ctl.sh logs openvino")
+        sys.exit(f"[!] Lost the connection to the server: {e}. Look at: scripts\\k13ctl logs openvino")
     except KeyboardInterrupt:
         sys.exit(130)

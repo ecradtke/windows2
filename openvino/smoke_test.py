@@ -1,5 +1,5 @@
 """K13 smoke test (standard library only): wait until the AI server has both models loaded, then run one embedding
-and one short chat answer. Prints plain messages, never tracebacks. Used by `./scripts/k13ctl.sh test`.
+and one short chat answer. Prints plain messages, never tracebacks. Used by `scripts\\k13ctl test`.
 
     python3 smoke_test.py [--url http://127.0.0.1:11434] [--wait 900]
 """
@@ -48,7 +48,7 @@ def wait_ready(url, max_wait):
             msg = f"server not answering yet ({err or 'HTTP ' + str(status)})"
         waited = int(time.time() - t0)
         if waited >= max_wait:
-            print(f"[!] Gave up after {waited}s: {msg}. Look at: ./scripts/k13ctl.sh logs openvino")
+            print(f"[!] Gave up after {waited}s: {msg}. Look at: scripts\\k13ctl logs openvino")
             return last
         if msg != shown or waited % 60 < 5:
             print(f"[*] Waiting ({waited}s): {msg}")

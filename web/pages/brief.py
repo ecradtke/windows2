@@ -53,7 +53,7 @@ with st.container(key="card_brief_form"):
     hours = c3.number_input("Hours back", min_value=1, max_value=24 * 30, value=24, step=1)
     top_k = c4.number_input("Articles (Top K)", min_value=1, max_value=50, value=12, step=1)
     run = c5.button(":material/play_arrow: Generate brief (dry run)", type="primary", use_container_width=True)
-    st.caption("The portal never posts to Facebook. To publish, run ./scripts/run-brief.sh --post on the server.")
+    st.caption("The portal never posts to Facebook. To publish, run scripts\\k13ctl brief --post on the server.")
 
 if run:
     cmd = [sys.executable, str(BRIEF_SCRIPT), "--query", query, "--feed", feed, "--topic", topic,
@@ -76,7 +76,7 @@ section("file", "Saved briefs")
 files = sorted(OUT_DIR.glob("brief_*.md"), reverse=True) if OUT_DIR.exists() else []
 files = [f for f in files if not f.name.endswith("_facebook.md")]
 if not files:
-    st.caption("No briefs yet. Generate one above, or run ./scripts/run-brief.sh on the server.")
+    st.caption("No briefs yet. Generate one above, or run scripts\\k13ctl brief on the server.")
 else:
     def label(p: Path) -> str:
         try:

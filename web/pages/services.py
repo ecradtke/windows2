@@ -1,4 +1,4 @@
-"""k13ctl Services page: a card per K13 systemd unit (status, uptime, memory, controls) and a journal log panel."""
+"""k13ctl Services page: a card per K13 service (status, uptime, memory, controls) and a log panel."""
 import hmac
 import html
 import os
@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import requests
 import streamlit as st
 
-from k13_services import BY_KEY, control, format_bytes, unit_logs, unit_status, uptime
+from k13_services import BY_KEY, control, format_bytes, service_status, unit_logs
 from k13_theme import apply_theme, icon, page_title, top_nav
 
 st.set_page_config(page_title="K13 AI Hub | Services", page_icon="⚡", layout="wide",
@@ -41,7 +41,7 @@ CARDS = {
     "web": {"title": "K13 Web Portal", "port": str(st.get_option("server.port") or 8501), "mem": "Python Runtime", "hw": "Web",
             "desc": "Streamlit web interface for vector intelligence, chat, telemetry & model switching"},
     "rss-timer": {"title": "FreshRSS Vector Synchronizer", "port": "Every 5m", "mem": "NPU Embeddings", "hw": "Intel NPU",
-                  "desc": "Scheduled timer running every 5 min (FreshRSS NAS -> PostgreSQL -> NPU BGE -> Qdrant)"},
+                  "desc": "Task Scheduler task running every 5 min (FreshRSS NAS -> PostgreSQL -> NPU BGE -> Qdrant)"},
 }
 
 
@@ -66,21 +66,22 @@ def probe_health(key: str):
 
 
 def pill(s: dict) -> str:
-    if "error" in s:
-        return '<span class="k-pill idle"><span class="k-dot idle"></span>unknown</span>'
-    active = s.get("ActiveState", "?")
-    if s.get("LoadState") == "not-found":
+    state = s.get("state", "unknown")
+    if state == "not-installed":
         return '<span class="k-pill idle"><span class="k-dot idle"></span>not installed</span>'
-    cls = {"active": "on", "failed": "off", "inactive": "off", "activating": "wait", "deactivating": "wait",
-           "reloading": "wait"}.get(active, "idle")
-    return f'<span class="k-pill {cls}"><span class="k-dot {cls}"></span>{esc(active)}</span>'
+    label = {"active": "active", "activating": "restarting", "inactive": "inactive", "failed": "failed"}.get(state, state)
+    if s.get("task_state") == "Disabled":
+        label = "disabled"
+    cls = {"active": "on", "failed": "off", "inactive": "off", "activating": "wait"}.get(state, "idle")
+    return f'<span class="k-pill {cls}"><span class="k-dot {cls}"></span>{esc(label)}</span>'
 
 
 # ------------------------------------------------------------------------------ heading + smoke test
 head_l, head_r = st.columns([4, 1.3], vertical_alignment="center")
 with head_l:
-    page_title("server", "Ubuntu Systemd Services & Cluster Control (k13ctl.sh)",
-               "Native Linux systemd daemons running on this host without Docker or virtualization layers.")
+    page_title("server", "Windows Services & Cluster Control (k13ctl)",
+               "Native background processes on this PC, supervised by k13ctl and scheduled by Windows Task Scheduler. "
+               "No Docker, no WSL.")
 with head_r:
     run_smoke = st.button(":material/terminal: Run Live Smoke Test (k13ctl test)", type="primary", use_container_width=True)
 
@@ -115,7 +116,7 @@ if st.session_state.get("smoke"):
 # ------------------------------------------------------------------------------ controls gate
 unlocked = CONTROLS_ON and (not CONTROLS_PIN or st.session_state.get("svc_unlocked", False))
 if not CONTROLS_ON:
-    st.info("Controls are turned off (SERVICE_CONTROLS=off in .env). Use ./scripts/k13ctl.sh on the server instead.")
+    st.info("Controls are turned off (SERVICE_CONTROLS=off in .env). Use scripts\\k13ctl on the server instead.")
 elif not unlocked:
     pin = st.text_input("Enter the service-control PIN (SERVICE_CONTROLS_PIN in .env) to enable the buttons", type="password")
     if pin:
@@ -140,11 +141,11 @@ if pending and unlocked:
     elif svc.key == "qdrant" and action == "stop":
         warn = " Search and the RSS sync fail until Qdrant is started again."
     label = "Sync now" if (svc.key == "rss" and action == "start") else action
-    st.warning(f"{label.capitalize()} **{svc.unit}**?{warn}")
+    st.warning(f"{label.capitalize()} **{svc.name}**?{warn}")
     c1, c2, _ = st.columns([1, 1, 4])
     if c1.button(f"Yes, {label}", type="primary", use_container_width=True, key="svc_confirm"):
         st.session_state.svc_pending = None
-        st.session_state.svc_flash = control(svc.unit, action)
+        st.session_state.svc_flash = control(svc.key, action)
         st.rerun()
     if c2.button("Cancel", use_container_width=True, key="svc_cancel"):
         st.session_state.svc_pending = None
@@ -172,31 +173,32 @@ with tb_r:
 @st.fragment(run_every=10 if auto else None)
 def service_grid():
     keys = list(CARDS)
-    statuses = {k: unit_status(BY_KEY[k].unit) for k in keys}
-    rss_run = unit_status(BY_KEY["rss"].unit)
+    statuses = {k: service_status(k) for k in keys}
+    rss_run = service_status("rss")
     for row in range(0, len(keys), 2):
         cols = st.columns(2, gap="medium")
         for col, key in zip(cols, keys[row:row + 2]):
             svc, s, meta = BY_KEY[key], statuses[key], CARDS[key]
-            active = s.get("ActiveState", "")
-            mem = format_bytes(s.get("MemoryCurrent", "")) or meta["mem"]
+            active = s.get("state", "")
+            mem = format_bytes(s.get("memory")) or meta["mem"]
             if key == "rss-timer":
-                mem = format_bytes(rss_run.get("MemoryCurrent", "")) or meta["mem"]
-                nxt = s.get("NextElapseUSecRealtime", "")
-                cadence = meta["port"] + (f" · next {nxt.split(' ', 1)[-1]}" if nxt and nxt != "n/a" else "")
+                mem = format_bytes(rss_run.get("memory")) or meta["mem"]
+                nxt = s.get("next_run", "")
+                cadence = meta["port"] + (f" · next {nxt.split(' ', 1)[-1]}" if nxt else "")
+                up = "syncing now" if rss_run.get("state") == "active" else (s.get("task_state") or "Unknown")
             else:
                 cadence = meta["port"]
-            up = uptime(s) or ("Unknown" if active != "active" else "just started")
+                up = s.get("uptime") or ("Unknown" if active != "active" else "just started")
             health = probe_health(key)
             extra = []
             if "error" in s:
                 extra.append(esc(s["error"]))
-            if svc.unit.endswith(".service") and s.get("Result") not in ("", "success", None):
-                extra.append(f"Last result: {esc(s['Result'])} (exit {esc(s.get('ExecMainStatus', '?'))})")
-            if s.get("NRestarts", "0") not in ("", "0"):
-                extra.append(f"Auto-restarts: {esc(s['NRestarts'])}")
-            if key == "rss-timer" and s.get("LastTriggerUSec") not in ("", "n/a", "0", None):
-                extra.append(f"Last run: {esc(s['LastTriggerUSec'])}")
+            if key != "rss-timer" and s.get("last_exit") not in (None, 0):
+                extra.append(f"Last exit code: {esc(str(s['last_exit']))}")
+            if s.get("restarts"):
+                extra.append(f"Auto-restarts: {esc(str(s['restarts']))}")
+            if key == "rss-timer" and rss_run.get("last_run"):
+                extra.append(f"Last run: {esc(rss_run['last_run'])} (exit {esc(str(rss_run.get('last_exit')))})")
             if health:
                 extra.append(f'<span class="k-dot {"on" if health[0] else "off"}" style="width:7px;height:7px"></span> '
                              f'{esc(health[1])}')
@@ -231,8 +233,8 @@ def service_grid():
                             if st.button(":material/stop: Stop" if toggle_action == "stop" else ":material/play_arrow: Start",
                                          key=f"btn_{key}_{toggle_action}", disabled=not unlocked, use_container_width=True):
                                 ask(key, toggle_action)
-    st.caption(f"Updated {datetime.now().strftime('%H:%M:%S')}. Actions are queued with systemd and return right away. "
-               "The portal can only control the units listed here (see /etc/sudoers.d/k13-services).")
+    st.caption(f"Updated {datetime.now().strftime('%H:%M:%S')}. Actions run in the background (k13ctl) and return right away. "
+               "The portal can only control the services listed here.")
 
 
 service_grid()
@@ -240,16 +242,16 @@ service_grid()
 # ------------------------------------------------------------------------------ log panel
 st.write("")
 with st.container(key="card_logs"):
-    log_unit = BY_KEY[st.session_state.log_svc].journal_unit
+    log_unit = BY_KEY[st.session_state.log_svc].journal_unit   # a k13win service key, e.g. "openvino"
     lc = st.columns([3.2, 1, 1, 1.1, 0.5], vertical_alignment="center")
     n_lines = lc[1].selectbox("Lines", [50, 100, 200, 500, 1000], index=1, label_visibility="collapsed", key="log_n")
-    level = lc[2].selectbox("Level", ["all", "info", "notice", "warning", "err"], index=0, label_visibility="collapsed",
-                            key="log_level", help="Show this priority and more severe")
-    live = lc[3].checkbox("Live stream", value=False, key="log_live", help="Re-read the journal every 5 seconds")
+    level = lc[2].selectbox("Level", ["all", "warning", "err"], index=0, label_visibility="collapsed",
+                            key="log_level", help="Only lines that look like warnings / errors")
+    live = lc[3].checkbox("Live stream", value=False, key="log_live", help="Re-read the log every 5 seconds")
     lc[4].button(":material/refresh:", key="log_refresh", help="Refresh now")
-    lvl = "" if level == "all" else f" -p {level}"
+    lvl = "" if level == "all" else f" ({level} lines)"
     lc[0].markdown(f'<div class="mono" style="display:flex;align-items:center;gap:8px;font-size:.88rem">'
-                   f'{icon("terminal", "#34d399", 16)}journalctl -u {esc(log_unit)} -n {n_lines}{lvl}</div>',
+                   f'{icon("terminal", "#34d399", 16)}logs\\{esc(log_unit)}.log, last {n_lines}{esc(lvl)}</div>',
                    unsafe_allow_html=True)
 
     @st.fragment(run_every=5 if live else None)
@@ -258,4 +260,4 @@ with st.container(key="card_logs"):
                 height=420)
 
     log_view()
-    st.caption(f"To follow logs in a terminal: ./scripts/k13ctl.sh logs {'rss' if 'rss' in log_unit else log_unit.split('-')[1].split('.')[0]}")
+    st.caption(f"To follow logs in a terminal: scripts\\k13ctl logs {log_unit}")
