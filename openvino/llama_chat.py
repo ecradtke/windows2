@@ -142,6 +142,8 @@ class LlamaServer:
         self.backend: Optional[str] = None  # Vulkan, SYCL, ...
         self.offload: Optional[str] = None  # e.g. "37/37"
         self.tail = collections.deque(maxlen=40)
+        self.device_log = collections.deque(maxlen=30)   # llama-server's device / offload lines, shown in /healthz
+        self.gpu_buffers: Dict[str, float] = {}          # e.g. {"Vulkan0 model": 4455.0, "Vulkan0 KV": 2448.0} (MiB)
         atexit.register(self.stop)
 
     # --- lifecycle -----------------------------------------------------------
@@ -162,6 +164,8 @@ class LlamaServer:
         self.stop()
         self.device, self.device_name, self.backend, self.offload = "Unknown", None, None, None
         self.tail.clear()
+        self.device_log.clear()
+        self.gpu_buffers.clear()
         cmd = self.args(model_path, ctx)
         logger.info("[llama] Starting: " + " ".join(cmd))
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
@@ -177,7 +181,8 @@ class LlamaServer:
             try:
                 if requests.get(f"{BASE_URL}/health", timeout=2).status_code == 200:
                     if self.device == "Unknown":
-                        self.device = "GPU" if self.backend else "CPU"
+                        # No "offloaded N/M layers" line: a Vulkan/SYCL model buffer still proves the weights are on the GPU
+                        self.device = "GPU" if any(k.endswith(" model") for k in self.gpu_buffers) else "CPU"
                     logger.info(f"[llama] Ready: {model_id} on {self.device} ({self.device_name or self.backend or '?'}), "
                                 f"context {ctx:,} tokens, layers on GPU {self.offload or '?'}")
                     return
@@ -227,10 +232,16 @@ class LlamaServer:
             m = re.search(r"using device ([A-Za-z]+)\d* \((.*)\)( - |$)", line)
             if m:
                 self.backend, self.device_name = m.group(1), m.group(2)
-            m = re.search(r"ggml_(vulkan|sycl): (?:Device )?0[:=] ?(.+)", line, re.I)
+            m = re.search(r"ggml_(vulkan|sycl): (?:Device )?0\s*[:=]\s*(.+)", line, re.I)
             if m and not self.device_name:
                 self.backend = self.backend or m.group(1).capitalize()
                 self.device_name = m.group(2).split("|")[0].strip()
+            if re.search(r"vulkan|sycl|device|offload|buffer size|gpu|ggml_|fit", line, re.I) and len(self.device_log) < 30:
+                self.device_log.append(line.strip()[:200])
+            m = re.search(r"\b((?:Vulkan|SYCL|CUDA|ROCm)\d+)(?:_Host)? (model|KV|compute) buffer size\s*=\s*([\d.]+) MiB", line)
+            if m and "_Host" not in line:
+                self.gpu_buffers[f"{m.group(1)} {m.group(2)}"] = float(m.group(3))
+                self.backend = self.backend or re.sub(r"\d+$", "", m.group(1))
             m = re.search(r"offloaded (\d+)/(\d+) layers to GPU", line)
             if m:
                 n, total = int(m.group(1)), int(m.group(2))
