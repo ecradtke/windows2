@@ -10,6 +10,7 @@
     k13ctl probe [--sizes 4000,12000]   chat answers at several prompt sizes
     k13ctl brief [brief.py args]        daily news brief (dry run unless --post)
     k13ctl backup {k13|postgres} [--keep N] [--dest DIR]   backup to DROPIT_DIR, output appended to logs\backup_*.log
+    k13ctl reports [run_reports.py args]   nightly batch reports (reports\reports.json); --dry-run, --groups, --date
 
 "start/stop/restart rss" turns the scheduled sync on/off; "start rss" also runs one sync right away.
 Run it as scripts\\k13ctl.cmd (uses the project's .venv).
@@ -129,13 +130,17 @@ def run_py(script: str, *args: str) -> int:
 
 def cmd_backup(which: str, args) -> int:
     """Run a backup script; from a scheduled task (no console) its output goes to logs\\backup_<which>.log."""
-    script = f"scripts/backup_{which}.py"
+    return run_logged(f"scripts/backup_{which}.py", f"backup_{which}", args)
+
+
+def run_logged(script: str, logname: str, args) -> int:
+    """Run a script in a console as usual; from a scheduled task (no console) append its output to logs\\<logname>.log."""
     if sys.stdout is not None and sys.stdout.isatty():
         return run_py(script, *args)
     k.LOG_DIR.mkdir(parents=True, exist_ok=True)
     cfg = k.load_config()
     py = cfg.py if cfg.py.exists() else Path(sys.executable)
-    with open(k.LOG_DIR / f"backup_{which}.log", "ab") as log:
+    with open(k.LOG_DIR / f"{logname}.log", "ab") as log:
         log.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n".encode())
         log.flush()
         return subprocess.call([str(py), str(k.BASE_DIR / script), *args], stdout=log, stderr=subprocess.STDOUT,
@@ -198,6 +203,8 @@ def main(argv) -> int:
         return run_py("openvino/chat_probe.py", "--url", f"http://127.0.0.1:{cfg.ov_port}", *rest)
     elif cmd == "brief":
         return run_py("brief/brief.py", *rest)
+    elif cmd == "reports":
+        return run_logged("reports/run_reports.py", "reports", rest)
     elif cmd == "backup":
         if not rest or rest[0] not in ("k13", "postgres"):
             usage()

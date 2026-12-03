@@ -13,6 +13,7 @@ Windows Task Scheduler replaces the systemd timers and boot start:
   "K13 AI Hub"   at logon: k13ctl.py start all
   "K13 RSS Sync" every 5 minutes: k13ctl.py sync
   "K13 Backup", "K13 Postgres Backup"  nightly (scripts/install-backups.ps1)
+  "K13 Reports"         00:00: k13ctl.py reports (scripts/install-reports.ps1)
 
 Standard library + psutil only. It also runs on Linux/macOS (handy for tests), using sessions instead of
 Windows process flags.

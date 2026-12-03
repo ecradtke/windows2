@@ -6,7 +6,7 @@
 $a = Read-Host 'Stop all K13 services and remove the K13 scheduled tasks? Data stays. [y/N]'
 if ($a -notmatch '^[yY]') { exit 0 }
 if (Test-Path (Join-Path $BaseDir '.venv\Scripts\python.exe')) { Invoke-K13Ctl stop all }
-foreach ($n in 'K13 AI Hub', 'K13 RSS Sync', 'K13 Backup', 'K13 Postgres Backup') {
+foreach ($n in 'K13 AI Hub', 'K13 RSS Sync', 'K13 Backup', 'K13 Postgres Backup', 'K13 Reports') {
     Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue
 }
 & "$PSScriptRoot\desktop-launcher.ps1" -Remove | Out-Null
