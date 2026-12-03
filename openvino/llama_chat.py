@@ -78,7 +78,19 @@ UNLISTED_MODEL_CTX = 16_384
 
 
 def context_for(model_id: str) -> int:
-    return CHAT_MODELS.get(model_id, UNLISTED_MODEL_CTX)
+    """Listed models use CHAT_MODELS; others get UNLISTED_MODEL_CTX, or less when a local .gguf was trained shorter."""
+    if model_id in CHAT_MODELS:
+        return CHAT_MODELS[model_id]
+    if model_id.lower().endswith(".gguf") and os.path.isfile(model_id):
+        try:
+            from local_models import read_gguf_meta
+            meta = read_gguf_meta(model_id)
+            trained = meta.get(f"{meta.get('general.architecture')}.context_length")
+            if isinstance(trained, int) and 0 < trained < UNLISTED_MODEL_CTX:
+                return trained
+        except Exception:
+            pass
+    return UNLISTED_MODEL_CTX
 
 
 # ------------------------------------------------------------------------------
