@@ -1146,7 +1146,8 @@ if active_query:
         _decode_s = (_final_chunk.get("eval_duration") or 0) / 1e9 or max(_gen_s - _ttft, 1e-9)
         _thinking_chars = max(len(raw_response) - len(full_response), 0)
         query_stats = {
-            "model": _current_server_model,
+            # the model the AI server says answered (it reports the loaded one), not the name the portal sent
+            "model": _final_chunk.get("model") or _current_server_model,
             "gen": {
                 "tps": _out / _decode_s,
                 "out_tokens": _out, "in_tokens": _in, "ttft_s": _ttft,
