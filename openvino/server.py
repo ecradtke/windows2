@@ -620,6 +620,12 @@ def stream_answer(model: str, prompt: str, n_prompt: int, n_new: int, key: str):
     return StreamingResponse(gen(), media_type="application/x-ndjson")
 
 
+def loaded_chat_model() -> str:
+    """The chat model llama-server is actually running, whatever name the client sent in its request. Responses
+    report this in "model" so logs and reports record the real model, not a config default."""
+    return (llama.model_id if llama.alive() and llama.model_id else None) or current_llm_repo
+
+
 def answer_once(prompt: str, n_prompt: int, n_new: int):
     parts = []
     stats = run_generation(prompt, n_prompt, n_new, parts.append, threading.Event())
@@ -934,9 +940,10 @@ async def ollama_chat(req: OllamaChatRequest):
     msgs = [{"role": m.role, "content": m.content} for m in req.messages]
     prompt, n_prompt, n_new = await asyncio.to_thread(prepare, msgs)
     if req.stream:
-        return stream_answer(req.model, prompt, n_prompt, n_new, "message")
+        return stream_answer(loaded_chat_model(), prompt, n_prompt, n_new, "message")
+    model = loaded_chat_model()
     text, stats = await asyncio.to_thread(answer_once, prompt, n_prompt, n_new)
-    return {"model": req.model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    return {"model": model, "requested_model": req.model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "message": {"role": "assistant", "content": text}, "done": True, **stats}
 
 
@@ -946,9 +953,10 @@ async def ollama_generate(req: OllamaGenerateRequest):
     msgs = ([{"role": "system", "content": req.system}] if req.system else []) + [{"role": "user", "content": req.prompt}]
     prompt, n_prompt, n_new = await asyncio.to_thread(prepare, msgs)
     if req.stream:
-        return stream_answer(req.model, prompt, n_prompt, n_new, "response")
+        return stream_answer(loaded_chat_model(), prompt, n_prompt, n_new, "response")
+    model = loaded_chat_model()
     text, stats = await asyncio.to_thread(answer_once, prompt, n_prompt, n_new)
-    return {"model": req.model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    return {"model": model, "requested_model": req.model, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "response": text, "done": True, **stats}
 
 
@@ -967,7 +975,7 @@ async def ollama_embed(req: OllamaEmbedRequest):
         inputs = [inputs]
     
     results = await asyncio.to_thread(lambda: [compute_embedding(t) for t in inputs])
-    return {"embeddings": results}
+    return {"model": current_embed_repo, "embeddings": results}
 
 @app.post("/v1/embeddings")
 async def openai_embeddings(req: OpenAIEmbeddingRequest):
@@ -983,7 +991,7 @@ async def openai_embeddings(req: OpenAIEmbeddingRequest):
     return {
         "object": "list",
         "data": data,
-        "model": req.model,
+        "model": current_embed_repo,
         "usage": {"prompt_tokens": 0, "total_tokens": 0}
     }
 
