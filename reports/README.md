@@ -14,6 +14,8 @@ For each report it:
 ## Adding a report
 Add an object to the `reports` list:
 
+Current reports: `ai_headlines` (group `TechNews`) and `mn_headlines` (group `Minnesota`).
+
 | Key | Required | Meaning |
 |---|---|---|
 | `id` | yes | File and Firestore document name, e.g. `ai_headlines` |

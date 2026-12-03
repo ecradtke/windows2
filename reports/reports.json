@@ -10,6 +10,16 @@
       "max_articles": 40,
       "chars_per_article": 600,
       "enabled": true
+    },
+    {
+      "id": "mn_headlines",
+      "title": "Minnesota Headlines Brief",
+      "group": "Minnesota",
+      "window": "yesterday",
+      "prompt": "Generate a 3 headline brief about the biggest stories in Minnesota from yesterday.",
+      "max_articles": 40,
+      "chars_per_article": 600,
+      "enabled": true
     }
   ]
 }
