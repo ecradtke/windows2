@@ -128,6 +128,7 @@ Or all at once: `scripts\install.cmd -WithShare -WithBackups`.
 | Upgrade Qdrant | `scripts\install.cmd -UpgradeQdrant` |
 | Upgrade llama.cpp | `scripts\install-llama.cmd` |
 | Daily brief | `scripts\k13ctl brief` (dry run) / `scripts\k13ctl brief --post` |
+| Nightly reports | `scripts\k13ctl reports --dry-run` / `scripts\k13ctl reports` (schedule: `scripts\install-reports.cmd`) |
 | Memory per process | `scripts\k13ctl mem` |
 | Remove services (data kept) | `scripts\uninstall.cmd` |
 

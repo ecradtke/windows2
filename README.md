@@ -45,10 +45,11 @@ Each `.ps1` has a `.cmd` twin that runs it without changing PowerShell's executi
 |---|---|
 | `install.cmd` / `install.ps1` | Idempotent installer: Python envs, Qdrant, llama.cpp, Task Scheduler tasks, start services |
 | `install-llama.cmd` | Download (or upgrade) the official llama.cpp Windows build: Vulkan by default, `-Backend sycl` for oneAPI |
-| `k13ctl.cmd` / `k13ctl.py` | `status`, `start/stop/restart <svc>`, `logs <svc>`, `sync`, `timer on/off`, `test`, `mem`, `probe`, `brief`, `backup` |
+| `k13ctl.cmd` / `k13ctl.py` | `status`, `start/stop/restart <svc>`, `logs <svc>`, `sync`, `timer on/off`, `test`, `mem`, `probe`, `brief`, `reports`, `backup` |
 | `k13win.py` | The service layer: builds each service's command and environment from `.env`, supervises it, keeps logs in `logs\` |
 | `update.cmd` | `git pull`, refresh packages and tasks, restart services |
 | `backup_k13.py`, `backup_postgres.py`, `install-backups.cmd` | Project + Qdrant and PostgreSQL backups to `DROPIT_DIR`, scheduled nightly |
+| `install-reports.cmd` | Schedules the nightly batch reports (`reports\reports.json`) at 00:00: local files + Firestore |
 | `diagnose-gpu.cmd` | Read-only report on why models run on the CPU instead of the Intel GPU / NPU (drivers, devices, server errors) |
 | `desktop-launcher.cmd` | Adds a "K13 AI Hub" Start menu + desktop shortcut that opens the portal |
 | `setup-share.cmd` | Shares the `dropit` backup folder over SMB to your LAN |

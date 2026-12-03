@@ -31,7 +31,7 @@ External: FreshRSS API and PostgreSQL (`fetch42`, `freshrss`) on the NAS; backup
 
 ## Layout
 `openvino/` AI server (embeddings + llama.cpp supervisor, `chat_probe.py`, `mem_report.py`) - `web/` portal (`k13_services.py` drives the Services page through
-`scripts/k13win.py`) - `rss/` sync - `brief/` daily brief - `scripts/` installer (`install.ps1`), service layer (`k13win.py`, `k13ctl.py`), backups (Python),
+`scripts/k13win.py`) - `rss/` sync - `brief/` daily brief - `reports/` nightly batch reports (`reports.json` list, `run_reports.py`, task **K13 Reports** at 00:00, local files + Firestore `eve42`) - `scripts/` installer (`install.ps1`), service layer (`k13win.py`, `k13ctl.py`), backups (Python),
 helpers (`_lib.ps1`) - `docs/` guides. Config is a single `.env` parsed (never executed) by `scripts/k13win.py` and `scripts/_lib.ps1`; every
 service start re-reads it, so a restart picks up edits.
 
