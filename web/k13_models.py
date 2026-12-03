@@ -64,7 +64,25 @@ EMBED_DIMS = {"BAAI/bge-base-en-v1.5": 768, "BAAI/bge-small-en-v1.5": 384}
 
 def model_label(repo: str) -> str:
     m = LLM_BY_REPO.get(repo)
-    return m.name if m else (repo or "?").split("/")[-1]
+    if m:
+        return m.name
+    repo = repo or "?"
+    if repo.lower().endswith(".gguf"):          # a local file: C:\...\my-model-Q4_K_M.gguf
+        return repo.replace("\\", "/").split("/")[-1][:-5]
+    return repo.split("/")[-1]
+
+
+def local_models(base: str, timeout: float = 30) -> tuple[dict | None, str | None]:
+    """(report, error) from GET /api/local-models: every model downloaded on this computer."""
+    try:
+        r = requests.get(f"{base.rstrip('/')}/api/local-models", timeout=timeout)
+        if r.status_code == 200:
+            return r.json(), None
+        if r.status_code == 404:
+            return None, "The AI server is older than the portal: restart it (scripts\\k13ctl restart openvino)."
+        return None, f"Server error {r.status_code}: {r.text[:160]}"
+    except Exception as e:
+        return None, f"No answer from the AI server: {e}"
 
 
 def switch_status(base: str, kind: str = "llm", default_model: str = "") -> tuple[str, str, str | None]:

@@ -87,6 +87,10 @@ scripts\k13ctl probe                # chat answers at 2K-30K token prompts (chec
 - **Portal:** `http://localhost:8501` - **Qdrant dashboard:** `http://localhost:6333/dashboard`
 - **Switch the chat model** on the portal's **Model Switcher** tab (it downloads the GGUF if needed). A model that does not fit in memory fails at
   load time and the previous model is restored. Per-model context caps live in `CHAT_MODELS` in `openvino/llama_chat.py`.
+- **Downloaded models** (Model Switcher tab, `GET /api/local-models`): lists every model on disk with type, size, quantization, context
+  and path: the GGUF folder (`LLAMA_MODELS_DIR`), your own folders in `EXTRA_MODEL_DIRS` (`;`-separated), the Hugging Face cache, the
+  llama.cpp cache and the OpenVINO IR folder. Drop a `.gguf` into `%LOCALAPPDATA%\K13\data\gguf`, press *Rescan folders*, and switch to it
+  (unlisted models run with up to a 16K context).
 - The RSS sync runs every 5 minutes: `scripts\k13ctl logs rss`.
 
 ## 4. Backups and the network share

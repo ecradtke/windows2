@@ -38,6 +38,7 @@ logging.basicConfig(
 logger = logging.getLogger("openvino-server")
 
 import llama_chat  # noqa: E402  (after logging is configured)
+import local_models  # noqa: E402
 from llama_chat import LlamaServer, ThinkFilter  # noqa: E402
 
 # ------------------------------------------------------------------------------
@@ -301,10 +302,11 @@ def _update_active_model_metadata():
     """Refresh active_models_metadata to reflect the current chat model."""
     for k in [k for k, v in active_models_metadata.items() if v.get("details", {}).get("format") == "gguf"]:
         del active_models_metadata[k]
-    short = current_llm_repo.split("/")[-1]
+    is_file = current_llm_repo.lower().endswith(".gguf") and os.path.isabs(current_llm_repo)
+    short = os.path.basename(current_llm_repo)[:-5] if is_file else current_llm_repo.split("/")[-1]
+    quant = (local_models._quant_from_name(current_llm_repo) or "?") if is_file else llama_chat._split_id(current_llm_repo)[1]
     entry = {"name": short, "model": short,
-             "details": {"family": "llama.cpp", "quantization_level": llama_chat._split_id(current_llm_repo)[1],
-                         "format": "gguf"}}
+             "details": {"family": "llama.cpp", "quantization_level": quant, "format": "gguf"}}
     for alias in (short, current_llm_repo):
         active_models_metadata[alias] = entry
 
@@ -633,6 +635,37 @@ def answer_once(prompt: str, n_prompt: int, n_new: int):
 @app.get("/api/models")
 async def get_tags():
     return {"models": list({id(v): v for v in active_models_metadata.values()}.values())}
+
+
+def _local_models_report() -> Dict[str, Any]:
+    known_chat = [current_llm_repo, DEFAULT_LLM_REPO, model_switch_status.get("model") or "", *llama_chat.CHAT_MODELS]
+    known_embed = [current_embed_repo, DEFAULT_EMBED_REPO, "BAAI/bge-base-en-v1.5", "BAAI/bge-small-en-v1.5"]
+    rep = local_models.scan_all(llama_chat.LLAMA_MODELS_DIR, MODELS_DIR, known_chat, known_embed,
+                                llama_chat.local_dir_for, llama_chat._pick_files)
+    cur_llm_path = None
+    if llama.alive() and getattr(llama, "model_path", None):
+        cur_llm_path = os.path.normcase(os.path.abspath(llama.model_path))
+    embed_folder = current_embed_repo.split("/")[-1].lower()
+    for m in rep["models"]:
+        if m["kind"] == "chat":
+            m["active"] = bool(m["switch_id"]) and (
+                m["switch_id"] == current_llm_repo or os.path.normcase(os.path.abspath(m["path"])) == cur_llm_path)
+            m["context"] = llama_chat.context_for(m["switch_id"]) if m["switch_id"] else None
+        elif m["kind"] == "embedding":
+            # the loaded embedding model is the OpenVINO IR copy, not the HF-cache source files
+            m["active"] = m["format"] == "OpenVINO IR" and bool(m["switch_id"]) and (
+                m["switch_id"] == current_embed_repo or os.path.basename(m["path"]).lower() == embed_folder)
+        else:
+            m["active"] = False
+    rep.update(current_chat_model=current_llm_repo, current_embed_model=current_embed_repo)
+    return rep
+
+
+@app.get("/api/local-models")
+async def local_models_list():
+    """Every model downloaded on this computer (GGUF folders, HF cache, llama.cpp cache, OpenVINO IR folder),
+    with size, type, quantization, the id to switch to it and which ones are active."""
+    return await asyncio.to_thread(_local_models_report)
 
 
 @app.get("/api/version")

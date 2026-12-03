@@ -61,6 +61,7 @@ Each `.ps1` has a `.cmd` twin that runs it without changing PowerShell's executi
 - The portal's dark navy theme is pinned in `web/.streamlit/config.toml` and `web/k13_theme.py`.
 - The tabs in the top bar switch between **Intelligence RAG** (`/`), **Model Switcher** (`/models`), **Daily Brief** (`/brief`), **k13ctl Services** (`/services`) and **Config (.env)** (`/config`).
 - **Prompt Token Allowance** (RAG sidebar): the one and only setting for prompt size: the total token budget for the whole prompt (system prompt + question + retrieved excerpts), default 32K, up to 128K. Excerpts are sent whole, most relevant first, until the allowance is full. The active model's context window (prompt + `MAX_NEW_TOKENS`) is the only other limit.
+- **Model Switcher > Downloaded Models on This Computer** lists every model on disk (GGUF folder, `EXTRA_MODEL_DIRS`, Hugging Face and llama.cpp caches, OpenVINO IR folder), custom ones included, with size, type, quantization and which is active, and switches to any runnable one.
 - **Per-model context caps** live in `CHAT_MODELS` in `openvino/llama_chat.py`. llama-server is started with that `--ctx-size` and a q8_0 KV cache; a size that does not fit fails the model switch (rolled back) instead of producing garbage. Check each model on your PC with `scripts\k13ctl probe`.
 - **Daily Brief** runs `brief/brief.py` as a dry run and shows the saved briefs. It never posts to Facebook; use `scripts\k13ctl brief --post` for that.
 - **Config (.env)** is read-only and masks passwords, tokens and PINs.
