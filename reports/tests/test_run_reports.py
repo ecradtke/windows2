@@ -45,6 +45,10 @@ def test_config_loads():
     r = next(r for r in reps if r["id"] == "ai_headlines")
     assert r["group"] == "TechNews" and r["window"] == "yesterday"
     assert r["prompt"] == "Generate a 3 headline brief about the biggest stories in AI from yesterday."
+    mn = next(r for r in reps if r["id"] == "mn_headlines")
+    assert mn["group"] == "Minnesota" and mn["window"] == "yesterday" and mn.get("enabled", True)
+    assert mn["prompt"] == "Generate a 3 headline brief about the biggest stories in Minnesota from yesterday."
+    assert len({r["id"] for r in reps}) == len(reps)
 
 
 @pytest.fixture
