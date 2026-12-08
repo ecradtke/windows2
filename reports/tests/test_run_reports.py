@@ -98,3 +98,36 @@ def test_full_run_saves_local_copy(qdrant, tmp_path, monkeypatch):
     md = (tmp_path / "2026-12-02" / "ai_headlines.md").read_text(encoding="utf-8")
     assert "Big AI news [[2]](https://x/2)" in md and "<think>" not in md
     assert (tmp_path / "2026-12-02" / "ai_headlines.json").exists()
+
+
+def test_gas_report_config():
+    r = next(r for r in rr.load_reports() if r["id"] == "gas_prices")
+    assert r["title"] == "I've got gas!" and r["keywords"] == ["gas", "prices"] and not r.get("group")
+    assert r["prompt"].startswith("Build me a 3 topic synopsis of the messages being stated by these feeds about gas prices.")
+
+
+def _art(title, text=""):
+    return {"id": title, "title": title, "text": text, "url": "", "feed": "", "group": "", "ts": 0}
+
+
+def test_keyword_filter_all_and_any():
+    arts = [_art("Gas prices fall again"), _art("Gasoline price jumps", "at the pump"),
+            _art("Natural gas leak downtown"), _art("Egg prices soar"), _art("Las Vegas price war"),
+            _art("Weekend weather", "drivers paid less for gas; prices at stations fell")]
+    report = {"keywords": ["gas", "prices"]}
+    assert [a["title"] for a in rr.keyword_filter(arts, report)] == [
+        "Gas prices fall again", "Gasoline price jumps", "Weekend weather"]
+    report["keyword_match"] = "any"
+    assert len(rr.keyword_filter(arts, report)) == 6  # every one mentions gas or a price
+    assert rr.keyword_filter([_art("Las Vegas shows")], {"keywords": ["gas"]}) == []  # word starts only
+    assert rr.keyword_filter(arts, {}) == arts
+
+
+def test_ranking_stays_inside_keyword_matches(qdrant):
+    report = {"id": "t", "prompt": "p", "keywords": ["included"], "max_articles": 1}
+    start, end = rr.day_window(date(2026, 12, 2), TZ)
+    flt = rr.qdrant_filter(report, int(start.timestamp()), int(end.timestamp()))
+    arts = rr.keyword_filter(rr.fetch_window(qdrant, "rss_articles", flt), report)
+    assert len(arts) == 3  # 'other group - excluded' is in the window but lacks the keyword
+    chosen = rr.select_articles(qdrant, "rss_articles", flt, arts, report, lambda t: [1, 0, 0, 1])
+    assert len(chosen) == 1 and "included" in chosen[0]["title"]

@@ -130,8 +130,8 @@ def ensure_indexes(q, coll: str) -> None:
             pass  # already exists
 
 
-def to_article(payload: dict) -> dict:
-    return {"title": payload.get("title") or "Untitled", "url": payload.get("url") or "",
+def to_article(payload: dict, pid=None) -> dict:
+    return {"id": pid, "title": payload.get("title") or "Untitled", "url": payload.get("url") or "",
             "feed": payload.get("feed") or "", "group": payload.get("group") or "",
             "ts": int(payload.get("published_at") or 0), "text": payload.get("text") or ""}
 
@@ -153,9 +153,28 @@ def fetch_window(q, coll: str, flt) -> list[dict]:
     while True:
         pts, offset = q.scroll(collection_name=coll, scroll_filter=flt, limit=256, offset=offset,
                                with_payload=True, with_vectors=False)
-        arts += [to_article(p.payload or {}) for p in pts]
+        arts += [to_article(p.payload or {}, p.id) for p in pts]
         if offset is None:
             return dedupe(arts)
+
+
+def keyword_pattern(kw: str) -> re.Pattern:
+    """Whole-word start match, case-insensitive: 'gas' also hits 'gasoline' (not 'Vegas'); a plural like
+    'prices' also hits 'price' and 'priced'."""
+    kw = kw.strip().lower()
+    stem = kw[:-1] if len(kw) > 3 and kw.endswith("s") else kw
+    return re.compile(r"\b" + re.escape(stem) + r"\w*", re.I)
+
+
+def keyword_filter(arts: list[dict], report: dict) -> list[dict]:
+    """Keep articles whose title or text has the report's keywords: all of them (default) or, with
+    "keyword_match": "any", at least one."""
+    kws = [k for k in report.get("keywords") or [] if str(k).strip()]
+    if not kws:
+        return arts
+    pats = [keyword_pattern(str(k)) for k in kws]
+    test = any if str(report.get("keyword_match", "all")).lower() == "any" else all
+    return [a for a in arts if test(p.search(a["title"] + "\n" + a["text"]) for p in pats)]
 
 
 def select_articles(q, coll: str, flt, arts: list[dict], report: dict, embed) -> list[dict]:
@@ -166,9 +185,12 @@ def select_articles(q, coll: str, flt, arts: list[dict], report: dict, embed) ->
     else:
         try:
             vec = embed(report.get("search_query") or report["prompt"])
+            if report.get("keywords"):  # rank only the keyword matches
+                from qdrant_client.models import Filter, HasIdCondition
+                flt = Filter(must=list(flt.must or []) + [HasIdCondition(has_id=[a["id"] for a in arts])])
             pts = q.query_points(collection_name=coll, query=vec, query_filter=flt, limit=limit * 2,
                                  with_payload=True).points
-            chosen = dedupe([to_article(p.payload or {}) for p in pts])[:limit]
+            chosen = dedupe([to_article(p.payload or {}, p.id) for p in pts])[:limit]
             print(f"  {len(arts)} articles in the window; kept the {len(chosen)} most relevant to the prompt")
         except Exception as e:
             print(f"  [!] semantic ranking failed ({e}); keeping the {limit} newest articles")
@@ -190,7 +212,8 @@ def build_prompt(report: dict, arts: list[dict], tz, label: str) -> str:
     return (
         f"Request: {report['prompt']}\n\n"
         f"\"Yesterday\" means {label} ({tz.key}). Here are the {len(arts)} articles published that day"
-        f"{' in the ' + report['group'] + ' category' if report.get('group') else ''}, numbered:\n\n{ctx}\n\n"
+        f"{' in the ' + report['group'] + ' category' if report.get('group') else ''}"
+        f"{' that mention ' + ', '.join(repr(k) for k in report['keywords']) if report.get('keywords') else ''}, numbered:\n\n{ctx}\n\n"
         "Answer the request using ONLY these articles. Neutral, factual tone; keep figures, names and dates exact.\n"
         "After each statement, cite the article numbers it came from, like [2] or [1][4].\n"
         "Do not write a sources list or URLs (they are added for you). If the articles do not support the "
@@ -226,6 +249,8 @@ def render(body: str, arts: list[dict], report: dict, label: str, tz, markdown: 
     title = report.get("title") or report["id"]
     when = datetime.strptime(label, "%Y-%m-%d").strftime("%A, %B %d, %Y")
     scope = f" · {report['group']}" if report.get("group") else ""
+    if report.get("keywords"):
+        scope += f" · keywords: {', '.join(report['keywords'])}"
     out = [f"# {title}" if markdown else title, f"_{when} ({tz.key}){scope} · {len(arts)} articles_\n" if markdown
            else f"{when} ({tz.key}){scope} - {len(arts)} articles\n", body, "", "## Sources" if markdown else "Sources:"]
     for n in cited or range(1, len(arts) + 1):
@@ -267,14 +292,18 @@ def run_report(report, env, q, coll, tz, args, fs, requests) -> bool:
     start_ts, end_ts = int(start.timestamp()), int(end.timestamp())
     print(f"\n=== {report['id']}: {report.get('title', '')}\n  window {start:%Y-%m-%d %H:%M:%S} to "
           f"{end - timedelta(seconds=1):%Y-%m-%d %H:%M:%S} {tz.key}  (published_at {start_ts}..{end_ts - 1})"
-          f"  group={report.get('group') or '(any)'}" + (f" feed={report['feed']}" if report.get("feed") else ""))
+          f"  group={report.get('group') or '(any)'}" + (f" feed={report['feed']}" if report.get("feed") else "")
+          + (f" keywords={report['keywords']} ({report.get('keyword_match', 'all')})" if report.get("keywords") else ""))
 
     flt = qdrant_filter(report, start_ts, end_ts)
     arts = fetch_window(q, coll, flt)
     print(f"  {len(arts)} articles found")
+    if report.get("keywords"):
+        arts = keyword_filter(arts, report)
+        print(f"  {len(arts)} of them mention the keywords")
     if not arts:
         groups = [g for g, _ in list_groups(q, coll)]
-        hint = "" if report.get("group") in groups else f" Group {report.get('group')!r} is not in Qdrant; groups: {groups}"
+        hint = "" if not report.get("group") or report.get("group") in groups else f" Group {report.get('group')!r} is not in Qdrant; groups: {groups}"
         print(f"  [!] nothing to report for {label}.{hint}")
         return not args.strict
 
@@ -303,7 +332,8 @@ def run_report(report, env, q, coll, tz, args, fs, requests) -> bool:
     rec = {
         "report_id": report["id"], "title": report.get("title") or report["id"], "report_date": label,
         "timezone": tz.key, "window_start": start.isoformat(), "window_end": end.isoformat(),
-        "group": report.get("group") or "", "feed": report.get("feed") or "", "prompt": report["prompt"],
+        "group": report.get("group") or "", "feed": report.get("feed") or "",
+        "keywords": report.get("keywords") or [], "prompt": report["prompt"],
         "model": resp.get("model") or env.get("CHAT_MODEL", ""), "body": body,
         "markdown": render(body, arts, report, label, tz, True), "text": render(body, arts, report, label, tz, False),
         "article_count": len(arts),

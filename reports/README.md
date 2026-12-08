@@ -14,7 +14,8 @@ For each report it:
 ## Adding a report
 Add an object to the `reports` list:
 
-Current reports: `ai_headlines` (group `TechNews`) and `mn_headlines` (group `Minnesota`).
+Current reports: `ai_headlines` (group `TechNews`), `mn_headlines` (group `Minnesota`) and `gas_prices`
+("I've got gas!", every group, articles that mention both `gas` and `prices`).
 
 | Key | Required | Meaning |
 |---|---|---|
@@ -23,6 +24,8 @@ Current reports: `ai_headlines` (group `TechNews`) and `mn_headlines` (group `Mi
 | `title` | | Heading of the report |
 | `group` | | FreshRSS category to filter on (`scripts\k13ctl reports --groups` lists them) |
 | `feed` | | Also filter on one feed title |
+| `keywords` | | List of words the title or text must mention, e.g. `["gas", "prices"]`. Case-insensitive, word starts: `gas` also matches `gasoline`, `prices` also matches `price` |
+| `keyword_match` | | `all` (default, every keyword) or `any` (at least one) |
 | `window` | | `yesterday` (default) or `today` |
 | `max_articles` | | Default 40 |
 | `chars_per_article` | | Characters of each article sent to the model, default 600 |
