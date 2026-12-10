@@ -31,7 +31,24 @@ Current reports: `ai_headlines` (group `TechNews`), `mn_headlines` (group `Minne
 | `chars_per_article` | | Characters of each article sent to the model, default 600 |
 | `search_query` | | Text used to rank articles when there are too many (default: the prompt) |
 | `format` | | Extra formatting instructions appended to the prompt |
+| `template` | | Name of a file in `reports/templates` (without `.txt.j2`). The model returns headline + summary items as JSON (checked with Pydantic) and the report is laid out by that Jinja2 file instead of the default Markdown. Used by `ai_headlines` and `mn_headlines` (`headlines`) |
 | `enabled` | | `false` skips it in the nightly run |
+
+## Templates
+`templates/headlines.txt.j2` lays out the AI and Minnesota reports as
+
+```
+Headline1
+Summary
+
+Headline2
+Summary
+```
+
+Edit that file to change the layout; each item has `item.headline` and `item.summary`. The `.md` file then holds
+exactly that text, and the `.json` file and Firestore keep the `items` and `sources` lists. If the model's answer
+is not valid JSON, it is asked once more, and after that the report is saved in the default format.
+Reports without `template` (the gas report) are not affected.
 
 ## Commands
 ```

@@ -1,5 +1,5 @@
 {
-  "_comment": "Nightly batch reports, run in order by reports/run_reports.py (Task Scheduler 'K13 Reports', 00:00). Add a report by adding an object to the list. window: 'yesterday' = the whole previous calendar day in REPORT_TZ. group = the FreshRSS folder/category stored as 'group' in Qdrant. Optional: feed, keywords (title/text must mention them), keyword_match ('all' or 'any'), max_articles, chars_per_article, enabled.",
+  "_comment": "Nightly batch reports, run in order by reports/run_reports.py (Task Scheduler 'K13 Reports', 00:00). Add a report by adding an object to the list. window: 'yesterday' = the whole previous calendar day in REPORT_TZ. group = the FreshRSS folder/category stored as 'group' in Qdrant. Optional: feed, keywords (title/text must mention them), keyword_match ('all' or 'any'), max_articles, chars_per_article, enabled. Optional: template = name of a file in reports/templates (without .txt.j2); the model then returns headline/summary items and the report is laid out by that file.",
   "reports": [
     {
       "id": "ai_headlines",
@@ -7,6 +7,7 @@
       "group": "TechNews",
       "window": "yesterday",
       "prompt": "Generate a 3 headline brief about the biggest stories in AI from yesterday.",
+      "template": "headlines",
       "max_articles": 40,
       "chars_per_article": 600,
       "enabled": true
@@ -17,6 +18,7 @@
       "group": "Minnesota",
       "window": "yesterday",
       "prompt": "Generate a 3 headline brief about the biggest stories in Minnesota from yesterday.",
+      "template": "headlines",
       "max_articles": 40,
       "chars_per_article": 600,
       "enabled": true

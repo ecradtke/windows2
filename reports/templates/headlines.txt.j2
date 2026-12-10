@@ -1,0 +1,9 @@
+{#- Layout for reports with "template": "headlines" in reports.json.
+    Each item has .headline and .summary. Edit freely; blank lines here are blank lines in the report. -#}
+{% for item in items %}
+{{ item.headline }}
+{{ item.summary }}
+{% if not loop.last %}
+
+{% endif %}
+{% endfor %}

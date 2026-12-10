@@ -9,3 +9,5 @@ beautifulsoup4
 markdown
 psutil
 google-cloud-firestore
+pydantic>=2
+jinja2

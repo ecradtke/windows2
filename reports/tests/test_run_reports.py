@@ -2,6 +2,7 @@
 
     .venv\\Scripts\\python -m pytest reports\\tests -q
 """
+import json
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -77,27 +78,76 @@ def test_filter_selects_group_and_day(qdrant):
                                                 "midday AI story - included"]
 
 
-def test_full_run_saves_local_copy(qdrant, tmp_path, monkeypatch):
-    class FakeResp:
-        status_code = 200
-        def __init__(self, data): self.data = data
-        def raise_for_status(self): pass
-        def json(self): return self.data
+class FakeResp:
+    status_code = 200
+    def __init__(self, data): self.data = data
+    def raise_for_status(self): pass
+    def json(self): return self.data
+
+
+def _run(qdrant, tmp_path, report_id, answers):
+    """Run one report against the fake AI server; answers are the chat replies, in order."""
+    answers, sent = list(answers), []
 
     def post(url, json, timeout):
         if url.endswith("/api/embed"):
             return FakeResp({"embeddings": [[1, 0, 0, 0]]})
-        assert "TechNews" in json["messages"][1]["content"]
-        return FakeResp({"model": "fake", "message": {"content": "<think>x</think>1. Big AI news [2]\n2. More [1]\n3. Last [3]"}})
+        sent.append(json["messages"])
+        return FakeResp({"model": "fake", "message": {"content": answers.pop(0)}})
 
     fake_requests = SimpleNamespace(post=post, exceptions=SimpleNamespace(ConnectionError=ConnectionError))
     args = SimpleNamespace(date=date(2026, 12, 2), dry_run=False, strict=False, out_dir=tmp_path)
-    report = rr.load_reports()[0]
+    report = next(r for r in rr.load_reports() if r["id"] == report_id)
+    if report_id == "gas_prices":  # the fixture has no gas articles; reuse TechNews ones
+        report = {**report, "keywords": ["included"], "group": "TechNews"}
     ok = rr.run_report(report, {"CHAT_MODEL": "fake"}, qdrant, "rss_articles", TZ, args, None, fake_requests)
     assert ok
-    md = (tmp_path / "2026-12-02" / "ai_headlines.md").read_text(encoding="utf-8")
-    assert "Big AI news [[2]](https://x/2)" in md and "<think>" not in md
-    assert (tmp_path / "2026-12-02" / "ai_headlines.json").exists()
+    return (tmp_path / "2026-12-02" / f"{report_id}.md").read_text(encoding="utf-8"), sent
+
+
+EXPECTED = "Headline1\nSummary\n\nHeadline2\nSummary\n\nHeadline3\nSummary\n"
+JSON_ANSWER = ('<think>x</think>```json\n{"items": [{"headline": "1. Headline1", "summary": "Summary [2]"},'
+               ' {"headline": "**Headline2**", "summary": "Summary"}, {"headline": "Headline3", "summary": "Summary"}]}\n```')
+
+
+@pytest.mark.parametrize("report_id", ["ai_headlines", "mn_headlines"])
+def test_headline_reports_use_template(report_id):
+    assert next(r for r in rr.load_reports() if r["id"] == report_id)["template"] == "headlines"
+
+
+def test_template_matches_eric_layout():
+    items = [{"headline": f"Headline{i}", "summary": "Summary"} for i in (1, 2, 3)]
+    assert rr.render_template("headlines", items) == EXPECTED
+
+
+def test_parse_items_cleans_and_rejects():
+    assert rr.parse_items(JSON_ANSWER) == [{"headline": f"Headline{i}", "summary": "Summary"} for i in (1, 2, 3)]
+    assert rr.parse_items('[{"headline": "H", "summary": "S"}]') == [{"headline": "H", "summary": "S"}]
+    assert rr.parse_items("1. Big AI news [2]") is None
+    assert rr.parse_items('{"items": []}') is None
+    assert rr.parse_items('{"items": [{"headline": "H"}]}') is None
+
+
+def test_ai_report_follows_template(qdrant, tmp_path):
+    md, sent = _run(qdrant, tmp_path, "ai_headlines", [JSON_ANSWER])
+    assert md == EXPECTED and len(sent) == 1
+    assert "TechNews" in sent[0][1]["content"] and '"items"' in sent[0][1]["content"]
+    rec = json.loads((tmp_path / "2026-12-02" / "ai_headlines.json").read_text(encoding="utf-8"))
+    assert rec["template"] == "headlines" and len(rec["items"]) == 3 and rec["sources"]
+
+
+def test_template_retries_once_then_falls_back(qdrant, tmp_path):
+    md, sent = _run(qdrant, tmp_path, "ai_headlines", ["not json", JSON_ANSWER])
+    assert md == EXPECTED and len(sent) == 2
+    md, sent = _run(qdrant, tmp_path, "ai_headlines", ["not json", "1. Big AI news [2]"])
+    assert "Big AI news [[2]](https://x/2)" in md and "## Sources" in md
+
+
+def test_gas_report_is_unchanged(qdrant, tmp_path):
+    assert "template" not in next(r for r in rr.load_reports() if r["id"] == "gas_prices")
+    md, sent = _run(qdrant, tmp_path, "gas_prices", ["<think>x</think>Public Sentiment: calm [2]"])
+    assert "cite the article numbers" in sent[0][1]["content"] and '"items"' not in sent[0][1]["content"]
+    assert md.startswith("# I've got gas!") and "calm [[2]](https://x/2)" in md and "## Sources" in md
 
 
 def test_gas_report_config():

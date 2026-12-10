@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = Path(__file__).resolve().parent / "reports.json"
+TEMPLATES = Path(__file__).resolve().parent / "templates"
 SYSTEM_PROMPT = ("You are an objective, analytical news editor. You write short, factual briefs using only "
                  "the articles you are given, and you never invent facts, names, figures or links.")
 
@@ -198,6 +199,64 @@ def select_articles(q, coll: str, flt, arts: list[dict], report: dict, embed) ->
     return sorted(chosen, key=lambda a: a["ts"])
 
 
+# ---------------------------------------------------------------- templated reports
+# A report with "template": "<name>" asks the model for JSON items (headline + summary), checks them with
+# Pydantic, and lays them out with reports/templates/<name>.txt.j2 (Jinja2). Reports without it are unchanged.
+TEMPLATE_INSTRUCTIONS = (
+    "Answer the request using ONLY these articles. Neutral, factual tone; keep figures, names and dates exact.\n"
+    "Return ONLY a JSON object, with no other text, in exactly this shape:\n"
+    '{"items": [{"headline": "...", "summary": "..."}]}\n'
+    "One item per story the request asks for. headline: one short line. summary: one to three plain sentences. "
+    "No article numbers, citations, URLs, Markdown or numbering in the text.")
+
+
+def _one_line(v: str) -> str:
+    v = re.sub(r"\s+", " ", str(v)).strip()
+    v = re.sub(r"^(#+\s*|[-*\u2022]\s+|\d+[.)]\s+)", "", v)          # leading '#', bullet or '1.'
+    v = re.sub(r"\s*(\[\d+\])+", "", v)                               # stray [2] citations
+    return v.strip().strip("*_").strip()
+
+
+def _models():
+    from pydantic import BaseModel, Field, field_validator
+
+    class Item(BaseModel):
+        headline: str = Field(min_length=1)
+        summary: str = Field(min_length=1)
+
+        @field_validator("headline", "summary", mode="before")
+        @classmethod
+        def clean(cls, v):
+            return _one_line(v)
+
+    class Brief(BaseModel):
+        items: list[Item] = Field(min_length=1)
+
+    return Brief
+
+
+def parse_items(text: str) -> list[dict] | None:
+    """The model's JSON answer as [{'headline', 'summary'}], or None if it is not valid."""
+    from pydantic import ValidationError
+    t = strip_thinking(text)
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t.strip())
+    if t.startswith("["):
+        t = '{"items": ' + t + "}"
+    elif "{" in t:
+        t = t[t.index("{"): t.rindex("}") + 1]
+    try:
+        return [i.model_dump() for i in _models().model_validate_json(t).items]
+    except (ValidationError, ValueError):
+        return None
+
+
+def render_template(name: str, items: list[dict], **extra) -> str:
+    from jinja2 import Environment, FileSystemLoader, StrictUndefined
+    env = Environment(loader=FileSystemLoader(str(TEMPLATES)), trim_blocks=True, lstrip_blocks=True,
+                      keep_trailing_newline=True, undefined=StrictUndefined, autoescape=False)
+    return env.get_template(f"{name}.txt.j2").render(items=items, **extra)
+
+
 # ---------------------------------------------------------------- LLM
 def strip_thinking(t: str) -> str:
     t = re.sub(r"<think>.*?</think>", "", t, flags=re.S)
@@ -214,10 +273,11 @@ def build_prompt(report: dict, arts: list[dict], tz, label: str) -> str:
         f"\"Yesterday\" means {label} ({tz.key}). Here are the {len(arts)} articles published that day"
         f"{' in the ' + report['group'] + ' category' if report.get('group') else ''}"
         f"{' that mention ' + ', '.join(repr(k) for k in report['keywords']) if report.get('keywords') else ''}, numbered:\n\n{ctx}\n\n"
+        + (TEMPLATE_INSTRUCTIONS if report.get("template") else
         "Answer the request using ONLY these articles. Neutral, factual tone; keep figures, names and dates exact.\n"
         "After each statement, cite the article numbers it came from, like [2] or [1][4].\n"
         "Do not write a sources list or URLs (they are added for you). If the articles do not support the "
-        "request, say so briefly."
+        "request, say so briefly.")
         + (f"\n{report['format']}" if report.get("format") else "")
     )
 
@@ -321,13 +381,31 @@ def run_report(report, env, q, coll, tz, args, fs, requests) -> bool:
         return True
 
     t0 = time.time()
-    resp = post_with_retry(requests, f"{ov}/api/chat", {
-        "model": env.get("CHAT_MODEL", ""), "stream": False,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]},
-        int(env.get("REPORTS_LLM_TIMEOUT", "1800")), wait_s)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
+
+    def chat(msgs):
+        return post_with_retry(requests, f"{ov}/api/chat", {"model": env.get("CHAT_MODEL", ""), "stream": False,
+                               "messages": msgs}, int(env.get("REPORTS_LLM_TIMEOUT", "1800")), wait_s)
+
+    resp = chat(messages)
     body = strip_thinking(resp["message"]["content"])
+    items = None
+    if report.get("template"):
+        items = parse_items(body)
+        if items is None:  # one retry, showing the model its own answer
+            print("  answer was not valid JSON items; asking once more")
+            resp = chat(messages + [{"role": "assistant", "content": body}, {"role": "user", "content":
+                        'That was not valid. Reply with ONLY the JSON object {"items": [{"headline": "...", "summary": "..."}]}.'}])
+            body = strip_thinking(resp["message"]["content"])
+            items = parse_items(body)
+        if items is None:
+            print(f"  [!] still not valid JSON items; saving the plain answer without the {report['template']!r} template")
     took = round(time.time() - t0, 1)
     print(f"  generated in {took}s")
+    if items is not None:
+        markdown = text = render_template(report["template"], items, report=report, date=label)
+    else:
+        markdown, text = render(body, arts, report, label, tz, True), render(body, arts, report, label, tz, False)
 
     rec = {
         "report_id": report["id"], "title": report.get("title") or report["id"], "report_date": label,
@@ -335,7 +413,8 @@ def run_report(report, env, q, coll, tz, args, fs, requests) -> bool:
         "group": report.get("group") or "", "feed": report.get("feed") or "",
         "keywords": report.get("keywords") or [], "prompt": report["prompt"],
         "model": resp.get("model") or env.get("CHAT_MODEL", ""), "body": body,
-        "markdown": render(body, arts, report, label, tz, True), "text": render(body, arts, report, label, tz, False),
+        "template": report.get("template") if items is not None else "", "items": items or [],
+        "markdown": markdown, "text": text,
         "article_count": len(arts),
         "sources": [{"n": i, "title": a["title"], "url": a["url"], "feed": a["feed"],
                      "published_at": datetime.fromtimestamp(a["ts"], tz).isoformat()} for i, a in enumerate(arts, 1)],
