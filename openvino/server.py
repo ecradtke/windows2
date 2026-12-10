@@ -167,8 +167,8 @@ def export_embed_ir(repo: str, out_dir: str) -> None:
         tail = " | ".join(lines[-3:]) or f"exit code {r.returncode}"
         hint = ""
         if os.name == "nt" and any(x in tail for x in ("WinError", "DLL", ".dll", "c10")):
-            hint = (" -> PyTorch could not load its DLLs. Install the Microsoft Visual C++ Redistributable "
-                    "(scripts\\install.cmd does it, or: winget install Microsoft.VCRedist.2015+.x64), then restart.")
+            hint = (" -> PyTorch could not load its DLLs: the Visual C++ runtime is missing or older than 14.40. "
+                    "Run scripts\\update-vcredist.cmd, then scripts\\k13ctl restart openvino.")
         raise RuntimeError(f"export subprocess failed: {tail}{hint}")
 
 
