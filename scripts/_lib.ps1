@@ -107,3 +107,25 @@ function Register-K13Task ([string]$Name, [string]$Description, $Trigger, [strin
     Register-ScheduledTask -TaskName $Name -Description $Description -Action $action -Trigger $Trigger `
         -Principal $principal -Settings $settings -Force | Out-Null
 }
+
+# Installed Microsoft Visual C++ 2015-2022 x64 runtime as [version], or $null
+function Get-VCRuntimeVersion {
+    $vc = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
+    if (-not $vc -or $vc.Installed -ne 1) { return $null }
+    return [version]"$($vc.Major).$($vc.Minor).$($vc.Bld)"
+}
+
+# Make sure the VC++ runtime is 14.40 or newer (llama.cpp and PyTorch need it). Downloads Microsoft's official
+# installer (https://aka.ms/vs/17/release/vc_redist.x64.exe) and runs it quietly; Windows asks for admin rights.
+function Update-VCRuntime ([switch]$Force) {
+    $have = Get-VCRuntimeVersion
+    if ($have -and $have -ge [version]'14.40' -and -not $Force) { Write-Ok "Visual C++ runtime $have is new enough."; return }
+    Write-Log "Visual C++ runtime $(if ($have) { $have } else { 'missing' }) is too old for llama.cpp and PyTorch (need 14.40+). Installing the latest (admin prompt)..."
+    $exe = Join-Path $env:TEMP 'vc_redist.x64.exe'
+    Get-Download 'https://aka.ms/vs/17/release/vc_redist.x64.exe' $exe
+    $p = Start-Process -FilePath $exe -ArgumentList '/install', '/quiet', '/norestart' -Verb RunAs -Wait -PassThru
+    Remove-Item $exe -ErrorAction SilentlyContinue
+    # 0 = done, 1638 = a newer version is already installed, 3010 = done, reboot needed
+    if ($p.ExitCode -in 0, 1638, 3010) { Write-Ok "Visual C++ runtime now $(Get-VCRuntimeVersion)$(if ($p.ExitCode -eq 3010) { ' (restart Windows to finish)' })." }
+    else { Write-Warn "vc_redist.x64.exe exited with $($p.ExitCode). Install it by hand: https://aka.ms/vs/17/release/vc_redist.x64.exe" }
+}

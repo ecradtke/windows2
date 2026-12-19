@@ -15,8 +15,8 @@ Write-Host "OS: $($os.Caption) $($os.Version) (build $($os.BuildNumber))"
 Write-Host "CPU: $((Get-CimInstance Win32_Processor | Select-Object -First 1).Name)"
 Write-Host "RAM: $([math]::Round($os.TotalVisibleMemorySize / 1MB, 1)) GB total, $([math]::Round($os.FreePhysicalMemory / 1MB, 1)) GB free"
 
-$vc = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue
-Write-Host "Visual C++ runtime: $(if ($vc -and $vc.Installed -eq 1) { $vc.Version } else { 'MISSING (winget install Microsoft.VCRedist.2015+.x64)' })"
+$vcv = Get-VCRuntimeVersion
+Write-Host "Visual C++ runtime: $(if (-not $vcv) { 'MISSING' } else { $vcv })$(if (-not $vcv -or $vcv -lt [version]'14.40') { '   [!] too old: llama-server.exe crashes (0xC0000005) and torch fails (WinError 126). Fix: scripts\update-vcredist.cmd' })"
 
 Hdr 'GPU and NPU devices and their drivers'
 Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "GPU: $($_.Name)   driver $($_.DriverVersion) ($($_.DriverDate))   status $($_.Status)" }
@@ -74,7 +74,7 @@ if (Test-Path $P.LlamaBin) {
     Write-Host 'devices llama.cpp sees:'
     & $P.LlamaBin --list-devices 2>&1 | Select-Object -Last 8 | ForEach-Object { "    $_" }
     $rc = $LASTEXITCODE
-    Write-Host ("    (exit code {0}{1})" -f $rc, $(if ($rc -eq -1073741819) { ' = 0xC0000005 crash: update the Intel Arc graphics driver, or try scripts\install-llama.cmd -Backend cpu to confirm' } else { '' }))
+    Write-Host ("    (exit code {0}{1})" -f $rc, $(if ($rc -eq -1073741819) { ' = 0xC0000005 crash: usually a Visual C++ runtime older than 14.40 (scripts\update-vcredist.cmd)' } else { '' }))
     $llog = Join-Path $BaseDir 'logs\llama-server.log'
     if (Test-Path $llog) { Write-Host "last lines of $($llog):"; Get-Content $llog -Tail 15 | ForEach-Object { "    $_" } }
 } else {
