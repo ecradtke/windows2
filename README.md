@@ -46,6 +46,7 @@ Each `.ps1` has a `.cmd` twin that runs it without changing PowerShell's executi
 | `install.cmd` / `install.ps1` | Idempotent installer: Python envs, Qdrant, llama.cpp, Task Scheduler tasks, start services |
 | `install-llama.cmd` | Download (or upgrade) the official llama.cpp Windows build: Vulkan by default, `-Backend sycl` for oneAPI |
 | `k13ctl.cmd` / `k13ctl.py` | `status`, `start/stop/restart <svc>`, `logs <svc>`, `sync`, `timer on/off`, `test`, `mem`, `probe`, `brief`, `reports`, `backup` |
+| `start-llama.cmd` / `start-llama.ps1` | Stop all services (`k13ctl stop all`), free port 8080 and run llama-server with `Qwen/Qwen3-8B-GGUF:Q4_K_M` (alias `local-llm`, 16k context) for OpenClaw at `http://127.0.0.1:8080/v1` |
 | `k13win.py` | The service layer: builds each service's command and environment from `.env`, supervises it, keeps logs in `logs\` |
 | `update.cmd` | `git pull`, refresh packages and tasks, restart services |
 | `backup_k13.py`, `backup_postgres.py`, `install-backups.cmd` | Project + Qdrant and PostgreSQL backups to `DROPIT_DIR`, scheduled nightly |
