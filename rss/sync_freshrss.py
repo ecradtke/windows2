@@ -1,13 +1,16 @@
 import os
 import re
+import socket
 import time
+import uuid
 import requests
 import psycopg2
+from psycopg2 import errors as pg_errors
 from psycopg2.extras import execute_batch
 from bs4 import BeautifulSoup
 from qdrant_client import QdrantClient
 from qdrant_client.models import (PointStruct, VectorParams, Distance, Filter, FieldCondition,
-                                  Range, FilterSelector, PayloadSchemaType)
+                                  Range, FilterSelector, HasIdCondition, MatchAny, PayloadSchemaType)
 
 # --- Configuration ---
 FRESHRSS_BASE_URL = os.getenv("FRESHRSS_BASE_URL", "http://192.168.4.22:9801")
@@ -35,6 +38,49 @@ RETENTION_DAYS = int(os.getenv("QDRANT_RETENTION_DAYS", "30") or 0)
 def retention_cutoff_ts():
     """Unix time before which articles are outside the Qdrant window (None = no limit)."""
     return int(time.time()) - RETENTION_DAYS * 86400 if RETENTION_DAYS > 0 else None
+
+
+# One sync at a time per database, whichever PC or process it runs on. k13ctl only knows about syncs on its own
+# PC, and loses track of one whose supervisor was killed. PostgreSQL drops this lock by itself when the connection
+# ends, so a crashed sync never leaves it behind. Any fixed number works, but every copy of this script must use the same.
+SYNC_LOCK_KEY = 4213001
+DEADLOCK_RETRIES = 5
+
+
+def acquire_sync_lock(pg_conn):
+    """True if this process may sync; False (after saying who holds the lock) if another sync is running."""
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s);", (SYNC_LOCK_KEY,))
+        if cur.fetchone()[0]:
+            pg_conn.commit()   # the lock belongs to the connection, not to this transaction
+            return True
+        cur.execute("""
+            SELECT a.application_name, host(a.client_addr), to_char(a.backend_start, 'YYYY-MM-DD HH24:MI:SS TZ')
+            FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+            WHERE l.locktype = 'advisory' AND l.granted AND l.classid = 0 AND l.objid = %s
+              AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database());
+        """, (SYNC_LOCK_KEY,))
+        holder = cur.fetchone()
+    pg_conn.commit()
+    who = "{} at {}, connected since {}".format(*holder) if holder else "it has just finished"
+    print(f"[Postgres] Another RSS sync is already running ({who}). Skipping this run.")
+    return False
+
+
+def run_write(pg_conn, write):
+    """Run write(cursor) and commit. If PostgreSQL picks us as a deadlock victim, roll back and try again."""
+    for attempt in range(1, DEADLOCK_RETRIES + 1):
+        try:
+            with pg_conn.cursor() as cur:
+                result = write(cur)
+            pg_conn.commit()
+            return result
+        except pg_errors.DeadlockDetected:
+            pg_conn.rollback()
+            if attempt == DEADLOCK_RETRIES:
+                raise
+            print(f"[Postgres] Deadlock with another writer on rss_articles; retrying ({attempt}/{DEADLOCK_RETRIES - 1}).")
+            time.sleep(0.5 * attempt)
 
 
 def init_db(pg_conn):
@@ -206,11 +252,14 @@ def stage_to_postgres(pg_conn, items):
             ELSE rss_articles.vector_indexed
         END;
     """
-    with pg_conn.cursor() as cur:
+    records.sort(key=lambda r: r[0] or "")   # every writer locks rows in id order, so two of them cannot deadlock
+
+    def write(cur):
         execute_batch(cur, query, records)
         cur.execute("SELECT COUNT(*) FROM rss_articles;")
-        total_staged = cur.fetchone()[0]
-    pg_conn.commit()
+        return cur.fetchone()[0]
+
+    total_staged = run_write(pg_conn, write)
     print(f"[Postgres] Staged batch of {len(records)} articles (Total rows in DB: {total_staged}).")
 
 
@@ -243,6 +292,27 @@ def purge_expired_from_qdrant(pg_conn, q_client):
     except Exception as e:
         pg_conn.rollback()
         print(f"[Qdrant] Retention purge skipped this run: {e}")
+
+
+def article_point_id(article_id):
+    """The same Qdrant point ID for an article on every run (Python's hash() of a string changes per process)."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, article_id))
+
+
+def upsert_articles(q_client, points):
+    """Write the points, then delete any other point of the same articles (older versions of this script gave an
+    article a new ID on every run, so indexing it again left a duplicate)."""
+    q_client.upsert(collection_name=QDRANT_COLLECTION, points=points, wait=True)
+    stale = Filter(must=[FieldCondition(key="article_id", match=MatchAny(any=[p.payload["article_id"] for p in points]))],
+                   must_not=[HasIdCondition(has_id=[p.id for p in points])])
+    q_client.delete(QDRANT_COLLECTION, points_selector=FilterSelector(filter=stale), wait=True)
+
+
+def mark_indexed(pg_conn, article_ids):
+    """Set vector_indexed for the articles, locking the rows in id order."""
+    rows = [(i,) for i in sorted(article_ids)]
+    run_write(pg_conn, lambda cur: execute_batch(
+        cur, "UPDATE rss_articles SET vector_indexed = TRUE WHERE id = %s;", rows))
 
 
 def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
@@ -305,6 +375,13 @@ def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
         except Exception as e:
             print(f"[Qdrant] Health check notice: {e}")
 
+    try:
+        # upsert_articles() looks points up by article_id; the index keeps that fast.
+        q_client.create_payload_index(QDRANT_COLLECTION, field_name="article_id",
+                                      field_schema=PayloadSchemaType.KEYWORD)
+    except Exception as e:
+        print(f"[Qdrant] Could not index article_id (indexing still works, only slower): {e}")
+
     cutoff = retention_cutoff_ts()
     if cutoff:
         print(f"[Qdrant] Embedding only articles published in the last {RETENTION_DAYS} days.")
@@ -322,6 +399,7 @@ def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
                 LIMIT %s;
             """, (cutoff, cutoff, BATCH_SIZE))
             rows = cur.fetchall()
+        pg_conn.commit()   # do not hold a transaction open while the batch is embedded
 
         if not rows:
             break
@@ -335,7 +413,7 @@ def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
             try:
                 emb = get_embedding(session, prompt_text)
                 consecutive_connection_errors = 0
-                point_id = abs(hash(item_id)) % (1 << 63)
+                point_id = article_point_id(item_id)
                 points.append(PointStruct(
                     id=point_id,
                     vector=emb,
@@ -349,7 +427,7 @@ def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
                         "published_at": int(published_ts) if published_ts else 0
                     }
                 ))
-                processed_ids.append((item_id,))
+                processed_ids.append(item_id)
             except requests.exceptions.RequestException as e:
                 consecutive_connection_errors += 1
                 print(f"[Error] Embedding connection/HTTP error for article {item_id}: {e}")
@@ -361,10 +439,8 @@ def drain_unvectorized_to_qdrant(session, pg_conn, q_client):
                 print(f"[Error] Failed to embed article {item_id}: {e}")
 
         if points:
-            q_client.upsert(collection_name=QDRANT_COLLECTION, points=points)
-            with pg_conn.cursor() as cur:
-                execute_batch(cur, "UPDATE rss_articles SET vector_indexed = TRUE WHERE id = %s;", processed_ids)
-            pg_conn.commit()
+            upsert_articles(q_client, points)
+            mark_indexed(pg_conn, processed_ids)
             total_vectorized += len(points)
             print(f"[Qdrant] Vectorized batch of {len(points)} (Total this run: {total_vectorized}).")
 
@@ -381,12 +457,15 @@ def main():
     http_session = requests.Session()
 
     pg_conn = psycopg2.connect(
-        host=PG_HOST, port=PG_PORT, dbname=PG_DB, user=PG_USER, password=PG_PASS
+        host=PG_HOST, port=PG_PORT, dbname=PG_DB, user=PG_USER, password=PG_PASS,
+        application_name=f"k13-rss-sync on {socket.gethostname()}"[:63]
     )
-    init_db(pg_conn)
-    q_client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT, check_compatibility=False)
-
     try:
+        if not acquire_sync_lock(pg_conn):
+            return
+        init_db(pg_conn)
+        q_client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT, check_compatibility=False)
+
         token = get_freshrss_auth(http_session)
         action_token = get_action_token(http_session, token)
 
