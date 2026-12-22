@@ -125,7 +125,7 @@ Or all at once: `scripts\install.cmd -WithShare -WithBackups`.
 | Status / test | `scripts\k13ctl status` / `test` |
 | Restart one service | `scripts\k13ctl restart openvino` (`qdrant`, `openvino`, `web`, `rss`, `all`) |
 | Logs | `scripts\k13ctl logs openvino` (or open `logs\openvino.log`) |
-| Sync RSS now | `scripts\k13ctl sync` |
+| Sync RSS now | `scripts\k13ctl sync` (skipped if a sync is already running on this or another PC) |
 | Pause / resume the 5-minute sync | `scripts\k13ctl timer off` / `on` |
 | After editing `.env` | `scripts\k13ctl restart all` |
 | Update code | `scripts\update.cmd` |
